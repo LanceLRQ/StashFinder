@@ -264,10 +264,16 @@ impl Desktop {
             self.present_assets(position);
         }
     }
+    pub(super) fn has_active_tasks(&self) -> bool {
+        self.tasks.borrow().iter().any(|t| task_group(t) == 1)
+    }
     fn present_assets(&self, selection: Option<usize>) {
-        self.apply_selection(&Selection::None);
+        let same_selection = self.single() == selection;
+        if !same_selection {
+            self.apply_selection(&Selection::None);
+        }
         self.present(false);
-        if let Some(row) = selection {
+        if !same_selection && let Some(row) = selection {
             set_row_state(self.list, row, true);
             send(self.list, LVM_ENSUREVISIBLE, row, 0);
         }
@@ -626,8 +632,15 @@ impl Desktop {
                     };
                     let changed = {
                         let previous = app.snapshot.borrow();
-                        previous.version != snapshot.version || previous.error != snapshot.error
+                        previous.version != snapshot.version
+                            || previous.error != snapshot.error
+                            || previous.busy != snapshot.busy
+                            || previous.assets.len() != snapshot.assets.len()
                     };
+                    if !changed && !refresh {
+                        app.refresh_tasks();
+                        return;
+                    }
                     let status = if let Some(e) = &snapshot.error {
                         format!("设备读取失败：{e}（F5 重试）")
                     } else if snapshot.busy {
@@ -656,10 +669,13 @@ impl Desktop {
                 }
                 Err(e) => {
                     let error = format!("无法读取分区：{e:#}");
-                    app.snapshot.borrow_mut().error = Some(error.clone());
-                    if home {
-                        app.status(&error);
-                        app.update_preview();
+                    let changed = app.snapshot.borrow().error.as_deref() != Some(error.as_str());
+                    if changed {
+                        app.snapshot.borrow_mut().error = Some(error.clone());
+                        if home {
+                            app.status(&error);
+                            app.update_preview();
+                        }
                     }
                 }
             }
@@ -736,20 +752,33 @@ impl Desktop {
             let tasks_open = matches!(app.tabs.borrow().active().pane, Page::Tasks);
             match result {
                 Ok(data) => {
-                    app.automatic.set(Some(data.automatic));
-                    app.mark_changed_indexes(&data.partitions);
-                    *app.task_indexes.borrow_mut() = data.partitions;
-                    *app.tasks.borrow_mut() = data.rows;
+                    let auto_changed =
+                        app.automatic.replace(Some(data.automatic)) != Some(data.automatic);
+                    let indexes_changed = *app.task_indexes.borrow() != data.partitions;
+                    let tasks_changed = *app.tasks.borrow() != data.rows;
+                    if !auto_changed && !indexes_changed && !tasks_changed {
+                        return;
+                    }
+                    if indexes_changed {
+                        app.mark_changed_indexes(&data.partitions);
+                        *app.task_indexes.borrow_mut() = data.partitions;
+                    }
+                    if tasks_changed {
+                        *app.tasks.borrow_mut() = data.rows;
+                    }
                     if tasks_open {
                         app.present_tasks();
-                    }
-                    if matches!(app.tabs.borrow().active().pane, Page::Overview) {
+                    } else if matches!(app.tabs.borrow().active().pane, Page::Overview)
+                        && (indexes_changed || tasks_changed)
+                    {
                         app.present(false);
                     }
                 }
                 Err(e) => {
-                    app.automatic.set(None);
-                    app.task_buttons();
+                    let was_known = app.automatic.replace(None).is_some();
+                    if was_known {
+                        app.task_buttons();
+                    }
                     if tasks_open {
                         app.status(&format!("无法读取索引任务：{e:#}（保留上次结果，F5 重试）"));
                     }

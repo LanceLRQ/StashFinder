@@ -60,9 +60,12 @@ pub(super) fn child(
     }
 }
 
-pub(super) fn set_text(hwnd: HWND, text: &str) {
+pub(super) fn set_text(hwnd: HWND, value: &str) {
+    if text(hwnd) == value {
+        return;
+    }
     // SAFETY: Windows copies this string synchronously.
-    let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(text)) };
+    let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(value)) };
 }
 
 pub(super) fn text(hwnd: HWND) -> String {
@@ -75,11 +78,20 @@ pub(super) fn text(hwnd: HWND) -> String {
 }
 
 pub(super) fn show(hwnd: HWND, visible: bool) {
+    // SAFETY: Reads the control's WS_VISIBLE flag before calling ShowWindow to avoid redundant repaints.
+    let currently_visible = unsafe { (GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0) != 0 };
+    if currently_visible == visible {
+        return;
+    }
     // SAFETY: This handle identifies a control owned by the calling UI thread.
     let _ = unsafe { ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE }) };
 }
 
 pub(super) fn enable(hwnd: HWND, enabled: bool) {
+    // SAFETY: Reads current enabled state on the UI thread to skip no-op WM_ENABLE redraws.
+    if unsafe { IsWindowEnabled(hwnd).as_bool() } == enabled {
+        return;
+    }
     // SAFETY: This handle identifies a control owned by the calling UI thread.
     let _ = unsafe { EnableWindow(hwnd, enabled) };
 }
@@ -90,11 +102,37 @@ pub(super) fn focus(hwnd: HWND) {
 }
 
 pub(super) fn place(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
-    // SAFETY: Geometry is in pixels and belongs to the control's parent.
-    let _ = unsafe { MoveWindow(hwnd, x, y, width.max(0), height.max(0), true) };
+    let width = width.max(0);
+    let height = height.max(0);
+    // SAFETY: Compares desired parent-relative bounds to avoid redundant MoveWindow repaints.
+    unsafe {
+        if let Ok(parent) = GetParent(hwnd)
+            && !parent.is_invalid()
+        {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_ok() {
+                let mut tl = POINT {
+                    x: rect.left,
+                    y: rect.top,
+                };
+                if windows::Win32::Graphics::Gdi::ScreenToClient(parent, &mut tl).as_bool()
+                    && tl.x == x
+                    && tl.y == y
+                    && (rect.right - rect.left) == width
+                    && (rect.bottom - rect.top) == height
+                {
+                    return;
+                }
+            }
+        }
+        let _ = MoveWindow(hwnd, x, y, width, height, true);
+    }
 }
 
 pub(super) fn check(hwnd: HWND, value: bool) {
+    if checked(hwnd) == value {
+        return;
+    }
     send(hwnd, BM_SETCHECK, usize::from(value), 0);
 }
 

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 pub const TASK_SNAPSHOT_EXPIRED: &str = "任务快照已更新，请重试";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
     pub partition_id: String,
@@ -26,7 +26,7 @@ pub struct TaskPage {
     pub paused: Vec<String>,
 }
 
-#[derive(Debug, Hash, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PartitionIndex {
     pub partition_id: String,
     pub paused: bool,

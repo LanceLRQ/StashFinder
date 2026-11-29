@@ -32,8 +32,9 @@ use std::{
 };
 use windows::Win32::{
     Graphics::Gdi::{
-        BeginPaint, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, EndPaint, HDC,
-        PAINTSTRUCT, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DT_CENTER, DT_NOPREFIX,
+        DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, HDC, PAINTSTRUCT,
+        SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
     },
     UI::Shell::{DefSubclassProc, SetWindowSubclass},
 };
@@ -89,8 +90,12 @@ struct Desktop {
     splitter_preview_state: chrome::SplitterState,
     query_frame: Cell<RECT>,
     query_focused: Cell<bool>,
+    query_cue_kind: Cell<u8>,
     command_bar_bottom: Cell<i32>,
     preview_area: Cell<RECT>,
+    status_parts_width: Cell<i32>,
+    status_left: RefCell<String>,
+    status_right: RefCell<String>,
     list: HWND,
     query: HWND,
     submit: HWND,
@@ -115,7 +120,6 @@ struct Desktop {
     inspector_state: inspector::InspectorState,
     inspector_buttons: [HWND; 3],
     status: HWND,
-    status_right: RefCell<String>,
     tabs: RefCell<Tabs>,
     snapshot: RefCell<Snapshot>,
     asset_rows: RefCell<Vec<library::AssetRow>>,
@@ -462,8 +466,12 @@ impl Desktop {
             splitter_preview_state: chrome::SplitterState::default(),
             query_frame: Cell::new(RECT::default()),
             query_focused: Cell::new(false),
+            query_cue_kind: Cell::new(u8::MAX),
             command_bar_bottom: Cell::new(0),
             preview_area: Cell::new(RECT::default()),
+            status_parts_width: Cell::new(0),
+            status_left: RefCell::new(String::new()),
+            status_right: RefCell::new(String::new()),
             list,
             query: make(
                 QUERY,
@@ -535,7 +543,6 @@ impl Desktop {
                 )?,
             ],
             status,
-            status_right: RefCell::new(String::new()),
             tabs: RefCell::new(tabs),
             snapshot: RefCell::new(Snapshot::default()),
             asset_rows: RefCell::new(vec![]),
@@ -635,12 +642,14 @@ impl Desktop {
     }
 
     pub(super) fn update_query_cue(&self) {
-        let cue = match self.tabs.borrow().active().pane {
-            Page::Overview => w!("搜索所有已登记分区…"),
-            Page::Browse(_) => w!("在当前目录搜索…"),
-            _ => w!("搜索文件名或路径…"),
+        let (kind, cue) = match self.tabs.borrow().active().pane {
+            Page::Overview => (0_u8, w!("搜索所有已登记分区…")),
+            Page::Browse(_) => (1_u8, w!("在当前目录搜索…")),
+            _ => (2_u8, w!("搜索文件名或路径…")),
         };
-        send(self.query, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
+        if self.query_cue_kind.replace(kind) != kind {
+            send(self.query, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
+        }
     }
 
     fn spawn<T: Send + 'static>(
@@ -741,10 +750,20 @@ impl Desktop {
     fn paint(&self) {
         let mut ps = PAINTSTRUCT::default();
         let mut client = RECT::default();
-        // SAFETY: Standard Win32 paint sequence for our main workspace window.
+        // SAFETY: Standard Win32 double-buffered paint sequence for our main workspace window.
         unsafe {
-            let dc = BeginPaint(self.hwnd, &mut ps);
+            let screen_dc = BeginPaint(self.hwnd, &mut ps);
             let _ = GetClientRect(self.hwnd, &mut client);
+            let width = (client.right - client.left).max(1);
+            let height = (client.bottom - client.top).max(1);
+            let mem = CreateCompatibleDC(Some(screen_dc));
+            let bmp = CreateCompatibleBitmap(screen_dc, width, height);
+            let use_mem = !mem.is_invalid() && !bmp.is_invalid();
+            let (dc, old_bmp) = if use_mem {
+                (mem, Some(SelectObject(mem, bmp.into())))
+            } else {
+                (screen_dc, None)
+            };
             let theme = self.theme.borrow();
             let p = theme.palette;
             let dpi = theme.dpi as i32;
@@ -837,6 +856,16 @@ impl Desktop {
                 theme::restore_object(dc, old);
             }
 
+            if let Some(old) = old_bmp {
+                let _ = BitBlt(screen_dc, 0, 0, width, height, Some(mem), 0, 0, SRCCOPY);
+                SelectObject(mem, old);
+            }
+            if !bmp.is_invalid() {
+                let _ = DeleteObject(bmp.into());
+            }
+            if !mem.is_invalid() {
+                let _ = DeleteDC(mem);
+            }
             let _ = EndPaint(self.hwnd, &ps);
         }
     }
@@ -1006,7 +1035,9 @@ impl Desktop {
             self.refresh_assets(false);
         } else {
             self.task_refresh.set(poll + 1);
-            if poll % 6 == 5 {
+            let fast_poll =
+                matches!(self.tabs.borrow().active().pane, Page::Tasks) || self.has_active_tasks();
+            if fast_poll && poll % 6 == 5 {
                 self.refresh_tasks();
             }
         }
@@ -1057,12 +1088,11 @@ impl Desktop {
         let tab_h = px(38);
         place(self.tab_strip, 0, 0, width, tab_h);
         self.ensure_active_tab_visible(self.tabs.borrow().active);
-        chrome::invalidate(self.tab_strip);
 
         // 2. Single-row page command bar (row 2).
         let cmd_h = px(44);
         let cmd_bottom = tab_h + cmd_h;
-        self.command_bar_bottom.set(cmd_bottom);
+        let prev_cmd_bottom = self.command_bar_bottom.replace(cmd_bottom);
         let btn_h = px(30);
         let cy = tab_h + (cmd_h - btn_h) / 2;
         let pad_x = px(12);
@@ -1195,7 +1225,7 @@ impl Desktop {
             );
         }
 
-        self.query_frame.set(query_frame);
+        let prev_query_frame = self.query_frame.replace(query_frame);
         if toolbar && query_frame.right > query_frame.left {
             // Vertically center single-line EDIT inside the Win11 rounded box with left icon padding.
             let edit_h = px(18);
@@ -1215,19 +1245,28 @@ impl Desktop {
         let status_h = if show_status { px(24) } else { 0 };
         if show_status {
             place(self.status, 0, client.bottom - status_h, width, status_h);
-            let right_w = px(240).min((width / 3).max(px(120)));
-            let parts = [width - right_w, -1];
-            send(
-                self.status,
-                SB_SETPARTS,
-                parts.len(),
-                parts.as_ptr() as isize,
-            );
-            let right_text = self.status_right.borrow().clone();
-            if !right_text.is_empty() {
-                let label = HSTRING::from(format!(" {right_text}"));
-                send(self.status, SB_SETTEXTW, 1, label.as_ptr() as isize);
+            if self.status_parts_width.replace(width) != width {
+                let right_w = px(240).min((width / 3).max(px(120)));
+                let parts = [width - right_w, -1];
+                send(
+                    self.status,
+                    SB_SETPARTS,
+                    parts.len(),
+                    parts.as_ptr() as isize,
+                );
+                let left_text = self.status_left.borrow().clone();
+                if !left_text.is_empty() {
+                    let label = HSTRING::from(format!(" {left_text}"));
+                    send(self.status, SB_SETTEXTW, 0, label.as_ptr() as isize);
+                }
+                let right_text = self.status_right.borrow().clone();
+                if !right_text.is_empty() {
+                    let label = HSTRING::from(format!(" {right_text}"));
+                    send(self.status, SB_SETTEXTW, 1, label.as_ptr() as isize);
+                }
             }
+        } else {
+            self.status_parts_width.set(0);
         }
 
         // 4. Content panes separated by draggable vertical splitters.
@@ -1264,7 +1303,7 @@ impl Desktop {
         }
 
         let mut list_right = width;
-        if preview {
+        let next_preview_area = if preview {
             let preview_left = (width - preview_w).max(list_left);
             place(
                 self.splitter_preview,
@@ -1274,17 +1313,17 @@ impl Desktop {
                 content_h,
             );
             list_right = (preview_left - splitter_w).max(list_left);
-            self.preview_area.set(RECT {
+            RECT {
                 left: preview_left,
                 top: content_top,
                 right: width,
                 bottom: content_bottom,
-            });
-            self.layout_inspector_actions();
+            }
         } else {
-            self.preview_area.set(RECT::default());
-            self.layout_inspector_actions();
-        }
+            RECT::default()
+        };
+        let prev_preview_area = self.preview_area.replace(next_preview_area);
+        self.layout_inspector_actions();
 
         place(
             self.list,
@@ -1293,17 +1332,34 @@ impl Desktop {
             (list_right - list_left).max(0),
             content_h,
         );
-        chrome::invalidate(self.hwnd);
-        chrome::invalidate(self.preview);
+        if prev_cmd_bottom != cmd_bottom
+            || prev_query_frame != query_frame
+            || prev_preview_area != next_preview_area
+        {
+            chrome::invalidate(self.hwnd);
+        }
     }
 
     pub(super) fn set_status_left(&self, text: &str) {
+        let mut current = self.status_left.borrow_mut();
+        if *current == text {
+            return;
+        }
+        current.clear();
+        current.push_str(text);
+        drop(current);
         let label = HSTRING::from(format!(" {text}"));
         send(self.status, SB_SETTEXTW, 0, label.as_ptr() as isize);
     }
 
     pub(super) fn set_status_right(&self, text: &str) {
-        *self.status_right.borrow_mut() = text.into();
+        let mut current = self.status_right.borrow_mut();
+        if *current == text {
+            return;
+        }
+        current.clear();
+        current.push_str(text);
+        drop(current);
         let label = HSTRING::from(format!(" {text}"));
         send(self.status, SB_SETTEXTW, 1, label.as_ptr() as isize);
     }

@@ -12,6 +12,8 @@ use windows::Win32::{
 
 pub(super) const INSPECTOR_CLASS: PCWSTR = w!("StashFinderInspector");
 pub(super) const INSPECTOR_ACT_BASE: usize = 2400;
+/// Query message returning how many times the inspector has painted (used by idle-flicker tests).
+pub(super) const WM_INSPECTOR_PAINT_COUNT: u32 = WM_APP + 43;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BadgeTone {
@@ -22,21 +24,21 @@ pub(super) enum BadgeTone {
     Danger,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct CapacityInfo {
     pub ratio: f32,
     pub primary: String,
     pub detail: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct InspectorAction {
     pub command_id: usize,
     pub label: &'static str,
     pub enabled: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct InspectorModel {
     pub title: String,
     pub subtitle: Option<String>,
@@ -76,6 +78,7 @@ pub(super) struct InspectorState {
     pub model: RefCell<InspectorModel>,
     pub scroll_y: Cell<i32>,
     pub content_height: Cell<i32>,
+    pub paint_count: Cell<u32>,
 }
 
 pub(super) fn register_inspector_class(hinstance: HINSTANCE) -> Result<()> {
@@ -101,6 +104,9 @@ pub(super) fn register_inspector_class(hinstance: HINSTANCE) -> Result<()> {
 
 impl Desktop {
     pub(super) fn set_inspector(&self, model: InspectorModel) {
+        if *self.inspector_state.model.borrow() == model {
+            return;
+        }
         let actions = model.actions.clone();
         *self.inspector_state.model.borrow_mut() = model;
         self.inspector_state.scroll_y.set(0);
@@ -191,7 +197,13 @@ unsafe extern "system" fn inspector_proc(
     };
     match message {
         WM_ERASEBKGND => return LRESULT(1),
+        WM_INSPECTOR_PAINT_COUNT => {
+            return LRESULT(app.inspector_state.paint_count.get() as isize);
+        }
         WM_PAINT => {
+            app.inspector_state
+                .paint_count
+                .set(app.inspector_state.paint_count.get().wrapping_add(1));
             paint_inspector_window(&app, hwnd);
             return LRESULT(0);
         }

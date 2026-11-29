@@ -476,12 +476,71 @@ impl Desktop {
             self.layout();
         }
         if send(self.list, LVM_GETITEMCOUNT, 0, 0) != count as isize {
-            send(self.list, LVM_SETITEMCOUNT, count, LVSICF_NOSCROLL as isize);
+            send(
+                self.list,
+                LVM_SETITEMCOUNT,
+                count,
+                (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as isize,
+            );
         }
         if count > 0 {
             if reset {
                 self.apply_selection(&self.tabs.borrow().active().selected);
                 send(self.list, LVM_ENSUREVISIBLE, top.min(count - 1), 0);
+            }
+            let (first, end) = self.visible_range();
+            if first < count {
+                send(
+                    self.list,
+                    LVM_REDRAWITEMS,
+                    first,
+                    (end.min(count) - 1) as isize,
+                );
+            }
+        }
+        self.set_status_left(&status);
+        self.changing.set(false);
+        self.update_preview();
+        self.update_menu();
+    }
+    /// Silently refreshes list rows, selection, breadcrumbs, and status without rebuilding columns, tree, or layout.
+    pub(super) fn present_in_place(&self, restore_selection: bool) {
+        if self.changing.replace(true) {
+            return;
+        }
+        let (count, top, status) = {
+            let tabs = self.tabs.borrow();
+            let tab = tabs.active();
+            let count = match &tab.pane {
+                Page::Overview => self.asset_rows.borrow().len(),
+                Page::Search(s) => s.total,
+                Page::Browse(b) => b.directory.as_ref().map_or(0, |d| d.total),
+                Page::Tasks => self.visible_tasks.borrow().len(),
+            };
+            (count, tab.top, tab.status.clone())
+        };
+        self.sync_browse_breadcrumbs();
+        if send(self.list, LVM_GETITEMCOUNT, 0, 0) != count as isize {
+            send(
+                self.list,
+                LVM_SETITEMCOUNT,
+                count,
+                (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as isize,
+            );
+        }
+        if count > 0 {
+            if restore_selection {
+                let tabs = self.tabs.borrow();
+                let desired = &tabs.active().selected;
+                if self.selection() != *desired {
+                    self.apply_selection(desired);
+                }
+                drop(tabs);
+                let cur_top = send(self.list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+                let target_top = top.min(count - 1);
+                if cur_top != target_top {
+                    send(self.list, LVM_ENSUREVISIBLE, target_top, 0);
+                }
             }
             let (first, end) = self.visible_range();
             if first < count {
@@ -1195,8 +1254,24 @@ impl Desktop {
                     return;
                 };
                 tab.pending = false;
+                let mut visual_changed = true;
                 match result {
                     Ok((snapshot, meta, offset, rows, new_selection)) => {
+                        let next_status = search_summary(&meta);
+                        let same_visible = s.total == meta.total
+                            && s.groups == meta.groups
+                            && tab.status == next_status
+                            && rows.iter().enumerate().all(|(i, row)| {
+                                s.rows.get(&(offset + i)).is_some_and(|old| {
+                                    old.partition_id == row.partition_id
+                                        && old.file.entry == row.file.entry
+                                        && old.file.name == row.file.name
+                                        && old.file.size == row.file.size
+                                        && old.file.modified == row.file.modified
+                                        && old.connection == row.connection
+                                        && old.duplicate_group == row.duplicate_group
+                                })
+                            });
                         s.id = Some(snapshot);
                         s.total = meta.total;
                         s.groups = meta.groups;
@@ -1209,14 +1284,17 @@ impl Desktop {
                             live_top
                         }
                         .min(meta.total.saturating_sub(1));
-                        tab.selected = if (!active || old_selection == selected)
+                        let next_sel = if (!active || old_selection == selected)
                             && let Some(row) = new_selection
                         {
                             Selection::Positions(vec![row])
                         } else {
                             Selection::None
                         };
-                        tab.status = search_summary(&meta);
+                        let same_selection = tab.selected == next_sel;
+                        tab.selected = next_sel;
+                        tab.status = next_status;
+                        visual_changed = !(same_visible && same_selection);
                         app.spawn(
                             runtime::request(Action::SearchCancel { id: previous }),
                             |_, _| {},
@@ -1227,8 +1305,8 @@ impl Desktop {
                     }
                 }
                 drop(tabs);
-                if active {
-                    app.present(true);
+                if active && visual_changed {
+                    app.present_in_place(true);
                 }
             },
         );
@@ -1423,34 +1501,61 @@ impl Desktop {
                     return;
                 };
                 tab.pending = false;
+                let mut visual_changed = true;
                 match result {
                     Ok((meta, rows, revealed)) => {
                         b.stale = false;
-                        if initial {
-                            b.directory = None;
-                            tab.selected = Selection::None;
-                        }
-                        let d = b.directory.get_or_insert_with(|| Directory {
-                            generation: meta.generation,
-                            revision: meta.revision,
-                            location: meta.location,
-                            ancestors: meta.ancestors,
-                            records: Rows::new(),
-                            total: meta.total,
-                            partial: meta.partial,
-                        });
-                        add_rows(&mut d.records, range.start, rows);
-                        if let Some((index, row)) = revealed {
-                            d.records.insert(index, row);
-                            tab.top = index;
-                            tab.selected = Selection::Positions(vec![index]);
-                        }
-                        tab.status = format!("{} 个项目", d.total);
+                        let mut next_status = format!("{} 个项目", meta.total);
                         if meta.partial {
-                            tab.status.push_str(" · 仅部分目录可用");
+                            next_status.push_str(" · 仅部分目录可用");
                         }
                         if meta.needs_validation {
-                            tab.status.push_str(" · 索引待校验");
+                            next_status.push_str(" · 索引待校验");
+                        }
+                        let same_directory = initial
+                            && b.directory.as_ref().is_some_and(|prev| {
+                                prev.generation == meta.generation
+                                    && prev.location == meta.location
+                                    && prev.total == meta.total
+                                    && prev.partial == meta.partial
+                                    && tab.status == next_status
+                                    && rows.iter().enumerate().all(|(i, row)| {
+                                        prev.records.get(&(range.start + i)).is_some_and(|old| {
+                                            old.entry == row.entry
+                                                && old.name == row.name
+                                                && old.size == row.size
+                                                && old.modified == row.modified
+                                                && old.kind == row.kind
+                                        })
+                                    })
+                            });
+                        if same_directory {
+                            if let Some(d) = b.directory.as_mut() {
+                                d.revision = meta.revision;
+                                add_rows(&mut d.records, range.start, rows);
+                            }
+                            visual_changed = false;
+                        } else {
+                            if initial {
+                                b.directory = None;
+                                tab.selected = Selection::None;
+                            }
+                            let d = b.directory.get_or_insert_with(|| Directory {
+                                generation: meta.generation,
+                                revision: meta.revision,
+                                location: meta.location,
+                                ancestors: meta.ancestors,
+                                records: Rows::new(),
+                                total: meta.total,
+                                partial: meta.partial,
+                            });
+                            add_rows(&mut d.records, range.start, rows);
+                            if let Some((index, row)) = revealed {
+                                d.records.insert(index, row);
+                                tab.top = index;
+                                tab.selected = Selection::Positions(vec![index]);
+                            }
+                            tab.status = next_status;
                         }
                     }
                     Err(error) => {
@@ -1463,11 +1568,8 @@ impl Desktop {
                     }
                 }
                 drop(tabs);
-                if active {
-                    app.present(initial);
-                    if initial {
-                        app.update_menu();
-                    }
+                if active && visual_changed {
+                    app.present_in_place(initial);
                 }
             },
         );

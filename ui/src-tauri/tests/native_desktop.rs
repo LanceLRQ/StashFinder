@@ -18,6 +18,7 @@ use windows::{
 const WM_TAB_IS_OVERVIEW: u32 = WM_APP + 40;
 const WM_TAB_ACTIVATE_OVERVIEW: u32 = WM_APP + 41;
 const WM_TAB_OVERVIEW_RECT: u32 = WM_APP + 42;
+const WM_INSPECTOR_PAINT_COUNT: u32 = WM_APP + 43;
 
 struct Process(Child);
 impl Drop for Process {
@@ -98,6 +99,17 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         assert!(IsWindowVisible(inspector).as_bool());
         let inspector_action = GetDlgItem(Some(window), 2400).expect("inspector action button");
         assert!(IsWindowVisible(inspector_action).as_bool());
+
+        // Silent background polling check: once settled, waiting across multiple tick intervals
+        // must not trigger spurious inspector repaints.
+        sleep(Duration::from_millis(600));
+        let paints_before = SendMessageW(inspector, WM_INSPECTOR_PAINT_COUNT, None, None).0;
+        sleep(Duration::from_millis(2000));
+        let paints_after = SendMessageW(inspector, WM_INSPECTOR_PAINT_COUNT, None, None).0;
+        assert_eq!(
+            paints_before, paints_after,
+            "idle background polling triggered unexpected inspector repaints"
+        );
 
         // Phase 2 checks: single-row command bar on Overview.
         let query = GetDlgItem(Some(window), 221).unwrap();

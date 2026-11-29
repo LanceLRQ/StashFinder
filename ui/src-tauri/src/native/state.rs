@@ -126,7 +126,7 @@ pub(super) enum Page {
     Tasks,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(super) enum Selection {
     #[default]
     None,

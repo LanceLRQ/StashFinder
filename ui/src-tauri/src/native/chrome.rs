@@ -32,7 +32,7 @@ pub(super) enum TabKind {
     Tasks,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct TabItem {
     pub kind: TabKind,
     pub title: String,
@@ -71,6 +71,7 @@ struct TabLayout {
     clamped_scroll: i32,
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct CrumbSegment {
     pub label: String,
     pub command_id: usize,
@@ -305,12 +306,19 @@ impl Desktop {
                 .collect::<Vec<_>>();
             (items, active)
         };
-        {
+        let changed = {
             let mut state = self.tab_strip_state.borrow_mut();
-            state.items = items;
+            if state.items == items {
+                false
+            } else {
+                state.items = items;
+                true
+            }
+        };
+        if changed {
+            self.ensure_active_tab_visible(active_index);
+            invalidate(self.tab_strip);
         }
-        self.ensure_active_tab_visible(active_index);
-        invalidate(self.tab_strip);
     }
 
     pub(super) fn ensure_active_tab_visible(&self, active_index: usize) {
@@ -1018,8 +1026,15 @@ fn paint_strip_icon_btn(
 
 impl Desktop {
     pub(super) fn sync_breadcrumbs(&self, segments: Vec<CrumbSegment>, placeholder: String) {
-        *self.breadcrumbs_state.segments.borrow_mut() = segments;
-        *self.breadcrumbs_state.placeholder.borrow_mut() = placeholder;
+        let mut cur_segs = self.breadcrumbs_state.segments.borrow_mut();
+        let mut cur_placeholder = self.breadcrumbs_state.placeholder.borrow_mut();
+        if *cur_segs == segments && *cur_placeholder == placeholder {
+            return;
+        }
+        *cur_segs = segments;
+        *cur_placeholder = placeholder;
+        drop(cur_segs);
+        drop(cur_placeholder);
         invalidate(self.path);
     }
 

@@ -17,6 +17,16 @@ use windows::Win32::Graphics::Gdi::{
 
 pub(super) const REBUILD_THUMBNAIL: usize = 315;
 type Key = (TabId, u64, usize);
+type EntryIconKey = (String, Vec<u8>, Option<String>, Option<String>);
+type PreviewIdentity = (
+    String,
+    Vec<u8>,
+    Option<String>,
+    Option<String>,
+    bool,
+    bool,
+    bool,
+);
 
 #[derive(Default)]
 pub(super) struct Images {
@@ -24,9 +34,11 @@ pub(super) struct Images {
     size: Cell<i32>,
     generation: Cell<u64>,
     rows: RefCell<HashMap<Key, i32>>,
+    entry_icons: RefCell<HashMap<EntryIconKey, i32>>,
     pending: RefCell<HashSet<Key>>,
     bitmap: Cell<HBITMAP>,
     preview_key: Cell<Option<Key>>,
+    preview_identity: RefCell<Option<PreviewIdentity>>,
     preview_request: RefCell<Option<String>>,
     sequence: Cell<u64>,
     batch_line: RefCell<String>,
@@ -164,6 +176,7 @@ impl Desktop {
     }
     pub(super) fn reset_visual_cache_view(&self) {
         self.images.preview_key.set(None);
+        self.images.preview_identity.borrow_mut().take();
         self.set_images(0);
         self.present(true);
     }
@@ -227,6 +240,7 @@ impl Desktop {
             .generation
             .set(self.images.generation.get().wrapping_add(1));
         self.images.rows.borrow_mut().clear();
+        self.images.entry_icons.borrow_mut().clear();
         self.images.pending.borrow_mut().clear();
         if !next.is_invalid() {
             // SAFETY: The standard icon is shared and copied into the owned list.
@@ -241,14 +255,26 @@ impl Desktop {
         if self.images.size.get() == 0 {
             return -1;
         }
-        let tabs = self.tabs.borrow();
-        let tab = tabs.active();
-        self.images
-            .rows
-            .borrow()
-            .get(&(tab.id, tab.epoch, row))
-            .copied()
-            .unwrap_or(0)
+        let (tab_id, epoch) = {
+            let tabs = self.tabs.borrow();
+            let tab = tabs.active();
+            (tab.id, tab.epoch)
+        };
+        if let Some(&idx) = self.images.rows.borrow().get(&(tab_id, epoch, row)) {
+            return idx;
+        }
+        if let Some(record) = self.record(row) {
+            let ekey = (
+                record.source.id,
+                record.row.entry,
+                record.row.size,
+                record.row.modified,
+            );
+            if let Some(&idx) = self.images.entry_icons.borrow().get(&ekey) {
+                return idx;
+            }
+        }
+        0
     }
     pub(super) fn images_tick(&self) {
         let status = batch::status(&self.visuals);
@@ -301,12 +327,22 @@ impl Desktop {
                 continue;
             }
             if let Some(r) = self.record(pos) {
+                let ekey = (
+                    r.source.id.clone(),
+                    r.row.entry.clone(),
+                    r.row.size.clone(),
+                    r.row.modified.clone(),
+                );
+                if let Some(&cached_idx) = self.images.entry_icons.borrow().get(&ekey) {
+                    self.images.rows.borrow_mut().insert(key, cached_idx);
+                    continue;
+                }
                 self.images.pending.borrow_mut().insert(key);
-                requests.push((key, r));
+                requests.push((key, ekey, r));
             }
         }
         let generation = self.images.generation.get();
-        for (key, record) in requests {
+        for (key, ekey, record) in requests {
             let request = self.image_id("row");
             let visuals = self.visuals.clone();
             let paths = self.paths();
@@ -354,6 +390,7 @@ impl Desktop {
                         }
                     });
                     app.images.rows.borrow_mut().insert(key, index);
+                    app.images.entry_icons.borrow_mut().insert(ekey, index);
                     let active = {
                         let tabs = app.tabs.borrow();
                         (tabs.active().id, tabs.active().epoch) == (key.0, key.1)
@@ -388,6 +425,7 @@ impl Desktop {
             )
         };
         if home {
+            self.images.preview_identity.borrow_mut().take();
             if !self.images.bitmap.get().is_invalid() {
                 self.display_picture(HBITMAP::default());
             }
@@ -399,17 +437,35 @@ impl Desktop {
         if key.is_some() && key == self.images.preview_key.get() {
             return;
         }
+        let record = enabled
+            .then(|| selected.and_then(|i| self.record(i)))
+            .flatten();
+        let next_identity = record.as_ref().map(|r| {
+            (
+                r.source.id.clone(),
+                r.row.entry.clone(),
+                r.row.size.clone(),
+                r.row.modified.clone(),
+                r.online,
+                r.history,
+                r.partial,
+            )
+        });
+        if next_identity.is_some() && *self.images.preview_identity.borrow() == next_identity {
+            self.images.preview_key.set(key);
+            return;
+        }
         if let Some(request) = self.images.preview_request.take() {
             visuals::cancel(&self.visuals, &request);
         }
         self.images.preview_key.set(None);
+        *self.images.preview_identity.borrow_mut() = next_identity;
         if !self.images.bitmap.get().is_invalid() {
             self.display_picture(HBITMAP::default());
         }
         if !enabled {
             return;
         }
-        let record = selected.and_then(|i| self.record(i));
         let Some(record) = record else {
             let count = send(self.list, LVM_GETSELECTEDCOUNT, 0, 0);
             let model = if count > 1 {
