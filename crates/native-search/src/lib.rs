@@ -6,7 +6,7 @@ mod tasks;
 mod window;
 
 use anyhow::{Result, bail, ensure};
-pub use registration::phase_label;
+pub use registration::{phase_label, register_named};
 use stashfinder_windows::{ipc, portable, scm, session::ManagedSession, storage};
 use std::path::Path;
 

@@ -1,6 +1,6 @@
 use super::*;
 use crate::native::files::{choice_label, set_row_state};
-use anyhow::{Context, bail};
+use anyhow::bail;
 use stashfinder_core::{
     assets::{Asset, Candidate, Observation},
     index::IndexMode,
@@ -648,7 +648,7 @@ impl Desktop {
     }
 
     pub(super) fn register_partition(&self) {
-        if self.assets_pending.replace(true) {
+        if self.registering.get() || self.assets_pending.replace(true) {
             return;
         }
         self.status("正在读取可登记分区…");
@@ -677,71 +677,75 @@ impl Desktop {
                 info(app.hwnd, "登记分区", "没有可登记的分区。");
                 return;
             }
-            let choices = items.iter().map(|c| candidate_label(c)).collect();
+            let choices = items
+                .iter()
+                .map(|c| (volume_name(&c.observation), candidate_label(c)))
+                .collect();
             let Some(mut pick) = app.ask(
                 "登记分区",
                 &[
-                    Field::Choice("分区", choices, 0),
+                    Field::Registration(choices),
                     Field::Check("登记后自动建立索引", true),
                 ],
             ) else {
                 return;
             };
-            let Some(candidate) = items.get(pick.choice()) else {
-                return;
-            };
+            let selected = pick.registrations();
             let automatic = pick.check();
-            let Some(mut name) = app.ask(
-                "登记分区名称",
-                &[Field::Edit("名称", volume_name(&candidate.observation))],
-            ) else {
-                return;
-            };
-            let name = name.text();
-            if let Err(e) = stashfinder_core::assets::validate_name(&name) {
-                info(app.hwnd, "名称无效", &e.to_string());
-                return;
+            let mut batch = Vec::with_capacity(selected.len());
+            for (index, name) in selected {
+                let candidate = items[index];
+                if candidate.weak
+                    && !confirm(
+                        app.hwnd,
+                        "确认登记分区",
+                        &format!(
+                            "分区「{name}」身份信息不足，无法可靠匹配已有记录。仍按新分区登记？"
+                        ),
+                    )
+                {
+                    return;
+                }
+                batch.push((candidate.clone(), name.trim().to_owned()));
             }
-            let allow_weak = candidate.weak
-                && confirm(
-                    app.hwnd,
-                    "确认登记分区",
-                    "所选分区身份信息不足，无法可靠匹配已有记录。仍按新分区登记？",
-                );
-            if candidate.weak && !allow_weak {
-                return;
-            }
-            let candidate = (*candidate).clone();
+            app.registering.set(true);
             app.status("正在登记分区…");
             app.spawn(
                 async move {
-                    let latest = assets(false).await?;
-                    let current = latest
-                        .candidates
-                        .iter()
-                        .find(|c| {
-                            c.observation.candidate_id == candidate.observation.candidate_id
-                                && c.observation.identity == candidate.observation.identity
-                                && !c.registered
-                                && c.blocked.is_none()
-                                && c.weak == candidate.weak
-                        })
-                        .context("登记状态已变化，请重新选择")?;
-                    ensure!(latest.error.is_none() && !latest.busy, "设备状态暂不可用");
-                    ensure!(
-                        !allow_weak || latest.version == snapshot.version,
-                        "所选分区已变化，请重新确认"
-                    );
-                    accepted(Action::Register {
-                        version: latest.version,
-                        candidate_id: current.observation.candidate_id.clone(),
-                        name: name.trim().into(),
-                        allow_weak,
-                        auto_index: Some(automatic),
-                    })
-                    .await
+                    let mut version = snapshot.version;
+                    let mut success = 0;
+                    let mut errors = vec![];
+                    for (candidate, name) in batch {
+                        let result = stashfinder_native_search::register_named(
+                            runtime::pipe(),
+                            version,
+                            &candidate,
+                            name.clone(),
+                            candidate.weak,
+                            automatic,
+                        )
+                        .await;
+                        match result {
+                            Ok((_, updated)) => {
+                                success += 1;
+                                version = updated;
+                            }
+                            Err(error) => errors.push(format!("{name}：{error:#}")),
+                        }
+                    }
+                    (success, errors)
                 },
-                |app, result| app.asset_command_finished(result),
+                |app, (success, errors)| {
+                    app.registering.set(false);
+                    app.refresh_assets(false);
+                    if !errors.is_empty() {
+                        info(
+                            app.hwnd,
+                            "分区登记结果",
+                            &format!("已登记 {success} 个分区\n\n{}", errors.join("\n")),
+                        );
+                    }
+                },
             );
         });
     }
@@ -998,9 +1002,9 @@ fn candidate_label(candidate: &Candidate) -> String {
     let o = &candidate.observation;
     format!(
         "{} · {} · {}{}",
-        volume_name(o),
         o.mounts.join("、"),
         o.identity.filesystem.as_deref().unwrap_or("未知"),
+        o.model.as_deref().unwrap_or("型号未知"),
         if candidate.weak {
             " · 身份待确认"
         } else {

@@ -184,7 +184,7 @@ async fn registration_confirms_the_published_partition_after_acceptance_and_busy
             };
             assert_eq!(
                 (version, candidate_id.as_str(), name.as_str()),
-                (7, "volume-path", "资料")
+                (7, "volume-path", "归档资料")
             );
             assert!(!allow_weak);
             assert_eq!(auto_index, Some(false));
@@ -201,8 +201,10 @@ async fn registration_confirms_the_published_partition_after_acceptance_and_busy
             }))
         }
     });
-    let id = register(&pipe, 7, &chosen, false, false).await.unwrap();
-    assert_eq!(id, "new-part");
+    let (id, version) = register_named(&pipe, 7, &chosen, "归档资料".into(), false, false)
+        .await
+        .unwrap();
+    assert_eq!((id.as_str(), version), ("new-part", 9));
     backend.await.unwrap();
 }
 

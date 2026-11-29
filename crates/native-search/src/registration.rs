@@ -63,12 +63,29 @@ pub(super) async fn register(
     allow_weak: bool,
     auto_index: bool,
 ) -> Result<String> {
+    let name = volume_name(&chosen.observation).chars().take(128).collect();
+    register_named(pipe, version, chosen, name, allow_weak, auto_index)
+        .await
+        .map(|(partition, _)| partition)
+}
+
+pub async fn register_named(
+    pipe: &str,
+    version: u64,
+    chosen: &Candidate,
+    name: String,
+    allow_weak: bool,
+    auto_index: bool,
+) -> Result<(String, u64)> {
     ensure!(selectable(chosen), "该分区无法登记，请刷新后重新选择");
     ensure!(!chosen.weak || allow_weak, "身份信息不足，需要单独确认");
     let volume = &chosen.observation;
     let submit = async || {
         // Snapshot versions restart with the backend. Check the selected identity before writing.
         let current = idle_snapshot(pipe).await?;
+        if let Some(error) = current.error {
+            bail!(error);
+        }
         ensure!(
             !chosen.weak || current.version == version,
             "{SNAPSHOT_EXPIRED}"
@@ -82,7 +99,7 @@ pub(super) async fn register(
             Action::Register {
                 version: current.version,
                 candidate_id: volume.candidate_id.clone(),
-                name: volume_name(volume).chars().take(128).collect(),
+                name: name.clone(),
                 allow_weak: chosen.weak && allow_weak,
                 auto_index: Some(auto_index),
             },
@@ -112,7 +129,7 @@ pub(super) async fn register(
                 && r.observation.candidate_id == volume.candidate_id
                 && r.observation.identity == volume.identity
         })
-        .map(|r| r.partition_id)
+        .map(|r| (r.partition_id, snapshot.version))
         .context("尚未确认登记结果，请刷新已登记分区")
 }
 
