@@ -90,6 +90,13 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         command(203); // Index tasks.
         command(203); // Select the existing tasks tab.
         assert_eq!(count(), 4);
+        let history = GetDlgItem(Some(window), 318).expect("task history filter is on the page");
+        let task_partition =
+            GetDlgItem(Some(window), 319).expect("task partition filter is on the page");
+        assert!(IsWindowVisible(history).as_bool() && IsWindowVisible(task_partition).as_bool());
+        SendMessageW(history, BM_CLICK, None, None);
+        assert_eq!(SendMessageW(history, BM_GETCHECK, None, None).0, 1);
+        assert_eq!(GetLastActivePopup(window), window);
         command(202);
         assert_eq!(count(), 3);
         PostMessageW(Some(window), WM_COMMAND, WPARAM(204), LPARAM(0)).unwrap();

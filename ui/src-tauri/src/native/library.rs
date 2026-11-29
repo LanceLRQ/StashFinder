@@ -22,6 +22,9 @@ pub(super) const REPORT: usize = 311;
 pub(super) const CANCEL_OPERATION: usize = 312;
 pub(super) const BATCH: usize = 313;
 const TASK_CHOOSE: usize = 314;
+pub(super) const TASK_GROUP_FIRST: usize = 315;
+pub(super) const TASK_PARTITION: usize = 319;
+pub(super) const TASK_GROUPS: [&str; 4] = ["最近动态", "当前", "需处理", "历史"];
 pub(super) const ASSET_MENU: &[(usize, &str)] = &[
     (files::OPEN, "浏览所选分区"),
     (REGISTER, "登记分区…"),
@@ -602,7 +605,58 @@ impl Desktop {
             tab.index_dirty |= affected;
         }
     }
+    pub(super) fn update_task_filter_controls(&self) {
+        for (i, button) in self.task_groups.into_iter().enumerate() {
+            check(button, i == self.task_filter.get());
+        }
+        let mut options = self.task_filter_options.borrow_mut();
+        let available = self
+            .snapshot
+            .borrow()
+            .assets
+            .iter()
+            .map(|asset| {
+                let registration = &asset.registration;
+                (registration.partition_id.clone(), registration.name.clone())
+            })
+            .collect::<Vec<_>>();
+        let selected = self
+            .task_partition
+            .borrow()
+            .as_ref()
+            .and_then(|id| {
+                available
+                    .iter()
+                    .position(|(part, _)| part == id)
+                    .map(|i| i + 1)
+            })
+            .unwrap_or(0);
+        if *options != available || send(self.task_partition_picker, CB_GETCOUNT, 0, 0) == 0 {
+            let names = std::iter::once("全部分区".into())
+                .chain(available.iter().map(|(_, name)| name.clone()))
+                .collect::<Vec<_>>();
+            combo_fill(self.task_partition_picker, &names, selected);
+            *options = available;
+        } else if send(self.task_partition_picker, CB_GETCURSEL, 0, 0) != selected as isize {
+            send(self.task_partition_picker, CB_SETCURSEL, selected, 0);
+        }
+        if selected == 0 {
+            self.task_partition.borrow_mut().take();
+        }
+    }
+    pub(super) fn change_task_partition(&self) {
+        let selected = send(self.task_partition_picker, CB_GETCURSEL, 0, 0);
+        let partition = usize::try_from(selected - 1).ok().and_then(|i| {
+            self.task_filter_options
+                .borrow()
+                .get(i)
+                .map(|(id, _)| id.clone())
+        });
+        *self.task_partition.borrow_mut() = partition;
+        self.present_tasks();
+    }
     fn present_tasks(&self) {
+        self.update_task_filter_controls();
         let selected = self.selected_task().map(|t| t.id);
         let group = self.task_filter.get();
         let partition = self.task_partition.borrow();
@@ -626,11 +680,7 @@ impl Desktop {
         let summary = if rows.is_empty() {
             "暂无索引任务".into()
         } else {
-            format!(
-                "{} · {} 项索引任务",
-                ["最近动态", "当前", "需处理", "历史"][group],
-                rows.len()
-            )
+            format!("{} · {} 项索引任务", TASK_GROUPS[group], rows.len())
         };
         drop(tasks);
         drop(partition);
@@ -850,9 +900,7 @@ impl Desktop {
             &[
                 Field::Choice(
                     "任务分类",
-                    ["最近动态", "当前", "需处理", "历史"]
-                        .map(str::to_string)
-                        .to_vec(),
+                    TASK_GROUPS.map(str::to_string).to_vec(),
                     self.task_filter.get(),
                 ),
                 Field::Choice("分区", names, selected),
@@ -869,6 +917,12 @@ impl Desktop {
     }
     pub(super) fn library_command(&self, id: usize) -> bool {
         match id {
+            TASK_GROUP_FIRST..TASK_PARTITION => {
+                if matches!(self.tabs.borrow().active().pane, Page::Tasks) {
+                    self.task_filter.set(id - TASK_GROUP_FIRST);
+                    self.present_tasks();
+                }
+            }
             RENAME | REMOVE | RETRY_ASSET | INDEX | TASK_CHOOSE => {
                 let Some(asset) = self.selected_volume_for_command() else {
                     return true;

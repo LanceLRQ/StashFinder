@@ -82,7 +82,9 @@ struct Desktop {
     group_assets: HWND,
     partition_actions: HWND,
     task_actions: HWND,
-    task_filter_button: HWND,
+    task_groups: [HWND; 4],
+    task_partition_picker: HWND,
+    task_filter_options: RefCell<Vec<(String, String)>>,
     task_cancel: HWND,
     task_retry: HWND,
     task_resume: HWND,
@@ -319,6 +321,15 @@ impl Desktop {
         let (sender, receiver) = std::sync::mpsc::channel();
         let make = |id, class, title, style, edge| child(hwnd, id, class, title, style, edge);
         let button = |id, title| make(id, w!("BUTTON"), title, WS_TABSTOP.0, false);
+        let task_group = |i: usize| {
+            make(
+                library::TASK_GROUP_FIRST + i,
+                w!("BUTTON"),
+                library::TASK_GROUPS[i],
+                WS_TABSTOP.0 | BS_RADIOBUTTON as u32 | BS_PUSHLIKE as u32,
+                false,
+            )
+        };
         popup(
             hwnd,
             &[
@@ -473,7 +484,20 @@ impl Desktop {
             )?,
             partition_actions: button(PARTITION_ACTIONS, "分区操作…")?,
             task_actions: button(TASK_ACTIONS, "任务操作…")?,
-            task_filter_button: button(library::TASK_FILTER, "筛选任务…")?,
+            task_groups: [
+                task_group(0)?,
+                task_group(1)?,
+                task_group(2)?,
+                task_group(3)?,
+            ],
+            task_partition_picker: make(
+                library::TASK_PARTITION,
+                w!("COMBOBOX"),
+                "任务分区",
+                WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0,
+                false,
+            )?,
+            task_filter_options: RefCell::new(vec![]),
             task_cancel: button(library::CANCEL_TASK, "取消任务")?,
             task_retry: button(library::RETRY_TASK, "重试任务")?,
             task_resume: button(library::RESUME, "继续分区…")?,
@@ -637,6 +661,9 @@ impl Desktop {
         match id {
             QUERY if event == EN_CHANGE as usize => self.queue_query(),
             SCOPE if event == CBN_SELCHANGE as usize => self.change_scope(),
+            library::TASK_PARTITION if event == CBN_SELCHANGE as usize => {
+                self.change_task_partition()
+            }
             OVERVIEW => self.activate(0),
             NEW_BROWSE => self.new_browse(None),
             NEW_SEARCH => self.new_search(String::new(), None),
@@ -879,7 +906,7 @@ impl Desktop {
             (self.group_assets, home),
             (self.partition_actions, home),
             (self.task_actions, tasks),
-            (self.task_filter_button, tasks),
+            (self.task_partition_picker, tasks),
             (self.task_cancel, tasks),
             (self.task_retry, tasks),
             (self.task_resume, tasks),
@@ -891,6 +918,12 @@ impl Desktop {
             (self.preview, preview),
         ] {
             show(control, visible);
+        }
+        for (i, group) in self.task_groups.into_iter().enumerate() {
+            show(group, tasks);
+            if tasks {
+                place(group, gap + i as i32 * px(77), y, px(71), control);
+            }
         }
         if browse {
             for (i, button) in [self.back, self.forward, self.up].into_iter().enumerate() {
@@ -917,8 +950,16 @@ impl Desktop {
             y += control + gap;
         }
         if tasks {
+            self.update_task_filter_controls();
+            place(
+                self.task_partition_picker,
+                gap + px(308),
+                y,
+                (width - px(324)).min(px(250)),
+                px(200),
+            );
+            y += control + gap;
             for (i, button) in [
-                self.task_filter_button,
                 self.task_actions,
                 self.task_cancel,
                 self.task_retry,
