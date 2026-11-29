@@ -5,7 +5,10 @@ pub(super) use windows::{
         Graphics::Gdi::{
             COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, GetSysColorBrush, HBITMAP,
         },
-        System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_LEFTNOWORDWRAP},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            SystemServices::{SS_ETCHEDHORZ, SS_LEFTNOWORDWRAP},
+        },
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::{HSTRING, PCWSTR, PWSTR, w},

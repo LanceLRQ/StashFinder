@@ -931,7 +931,6 @@ impl Desktop {
         enable(self.back, back);
         enable(self.forward, next);
         enable(self.up, up);
-        enable(self.close_tab, current);
         // SAFETY: The command IDs refer to the native menu owned by the workspace.
         unsafe {
             let menu = GetMenu(self.hwnd);

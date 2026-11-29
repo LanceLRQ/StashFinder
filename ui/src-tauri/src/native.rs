@@ -67,7 +67,7 @@ struct Desktop {
     overview: HWND,
     tab_strip: HWND,
     add: HWND,
-    close_tab: HWND,
+    tab_divider: HWND,
     pressed_tab_close: Cell<Option<usize>>,
     list: HWND,
     query: HWND,
@@ -431,9 +431,15 @@ impl Desktop {
                 WS_TABSTOP.0 | BS_RADIOBUTTON as u32 | BS_PUSHLIKE as u32,
                 false,
             )?,
-            tab_strip: make(232, WC_TABCONTROLW, "工作区标签页", WS_TABSTOP.0, false)?,
-            add: button(NEW_BROWSE, "+")?,
-            close_tab: button(CLOSE_TAB, "关闭标签")?,
+            tab_strip: make(
+                232,
+                WC_TABCONTROLW,
+                "工作区标签页",
+                WS_TABSTOP.0 | TCS_HOTTRACK,
+                false,
+            )?,
+            add: button(NEW_BROWSE, "＋")?,
+            tab_divider: make(0, w!("STATIC"), "", SS_ETCHEDHORZ.0, false)?,
             pressed_tab_close: Cell::new(None),
             list,
             query: make(
@@ -847,11 +853,21 @@ impl Desktop {
         let gap = px(8);
         let control = px(28);
         let mut y = gap;
-        place(self.overview, gap, y, px(62), control);
-        place(self.tab_strip, px(76), y, width - px(196), control);
-        place(self.add, width - px(114), y, px(31), control);
-        place(self.close_tab, width - px(77), y, px(69), control);
-        y += control + gap;
+        let tab_height = px(34);
+        let tab_start = px(70);
+        let add_start = width - px(44);
+        place(self.overview, gap, y, px(55), tab_height);
+        place(
+            self.tab_strip,
+            tab_start,
+            y,
+            add_start - tab_start - gap,
+            tab_height,
+        );
+        place(self.add, add_start, y, px(36), tab_height);
+        y += tab_height + px(3);
+        place(self.tab_divider, gap, y, width - 2 * gap, px(2));
+        y += gap;
         for (control, visible) in [
             (self.query, toolbar),
             (self.submit, toolbar),

@@ -6,7 +6,10 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, RECT, WPARAM},
-        UI::{Controls::TCM_GETITEMCOUNT, WindowsAndMessaging::*},
+        UI::{
+            Controls::{TCM_GETITEMCOUNT, TCM_GETROWCOUNT},
+            WindowsAndMessaging::*,
+        },
     },
     core::{PCWSTR, w},
 };
@@ -62,6 +65,14 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         };
         let is_overview = || SendMessageW(overview, BM_GETCHECK, None, None).0 == 1;
         assert!(is_overview());
+        let add = GetDlgItem(Some(window), 200).unwrap();
+        let query = GetDlgItem(Some(window), 221).unwrap();
+        assert_eq!(rect(add).top, rect(tabs).top);
+        assert!(rect(tabs).bottom < rect(query).top);
+        assert!(
+            GetDlgItem(Some(window), 202).is_err(),
+            "tab row has a redundant close button"
+        );
         let group = GetDlgItem(Some(window), 237).expect("physical disk grouping control");
         assert_eq!(SendMessageW(group, BM_GETCHECK, None, None).0, 0);
         SendMessageW(group, BM_CLICK, None, None);
@@ -99,6 +110,7 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
             command(201);
         }
         assert_eq!(count(), 28);
+        assert_eq!(SendMessageW(tabs, TCM_GETROWCOUNT, None, None).0, 1);
         assert!(IsWindowVisible(overview).as_bool());
         assert_eq!(rect(overview), pinned);
         assert!(pinned.right <= rect(tabs).left);

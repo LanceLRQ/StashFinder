@@ -195,7 +195,6 @@ impl Desktop {
         }
         send(self.tab_strip, TCM_SETCURSEL, active.wrapping_sub(1), 0);
         check(self.overview, active == 0);
-        enable(self.close_tab, active != 0);
     }
     fn save_tab(&self) {
         if self.pending_input.replace(false) {
