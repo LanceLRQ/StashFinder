@@ -10,15 +10,11 @@ use std::{
     io::Cursor,
     sync::Arc,
 };
-use windows::Win32::{
-    Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
-        GetSysColor,
-    },
-    System::SystemServices::{SS_BITMAP, SS_CENTERIMAGE},
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
+    GetSysColor,
 };
 
-pub(super) const PICTURE_STYLE: u32 = SS_BITMAP.0 | SS_CENTERIMAGE.0;
 pub(super) const REBUILD_THUMBNAIL: usize = 315;
 type Key = (TabId, u64, usize);
 
@@ -163,6 +159,14 @@ fn batch_status(job: &batch::BatchStatus) -> String {
 }
 
 impl Desktop {
+    pub(super) fn visual_paths(&self) -> Paths {
+        self.paths()
+    }
+    pub(super) fn reset_visual_cache_view(&self) {
+        self.images.preview_key.set(None);
+        self.set_images(0);
+        self.present(true);
+    }
     fn paths(&self) -> Paths {
         Paths::new(
             self.config_path
@@ -264,8 +268,11 @@ impl Desktop {
                 self.images.preview_key.set(None);
                 self.present(true);
                 self.status(&batch_status(job));
-            } else if !next.is_empty() && matches!(self.tabs.borrow().active().pane, Page::Tasks) {
-                set_text(self.status, &next);
+                self.refresh_status_right();
+            } else if !next.is_empty() {
+                self.set_status_right(&next);
+            } else {
+                self.refresh_status_right();
             }
         }
         let size = self.images.size.get();
@@ -358,26 +365,16 @@ impl Desktop {
             );
         }
     }
-    pub(super) fn has_picture(&self) -> bool {
-        !self.images.bitmap.get().is_invalid()
+    pub(super) fn current_preview_bitmap(&self) -> HBITMAP {
+        self.images.bitmap.get()
     }
     fn display_picture(&self, picture: HBITMAP) {
         let previous = self.images.bitmap.replace(picture);
-        let returned = HBITMAP(send(
-            self.picture,
-            STM_SETIMAGE,
-            IMAGE_BITMAP.0 as usize,
-            picture.0 as isize,
-        ) as *mut _);
-        // SAFETY: The detached original and any separate copy created by the static control are owned here.
-        unsafe {
-            if !returned.is_invalid() && returned != previous {
-                let _ = DeleteObject(returned.into());
-            }
-            if !previous.is_invalid() {
-                let _ = DeleteObject(previous.into());
-            }
+        if !previous.is_invalid() {
+            // SAFETY: The inspector reads `self.images.bitmap` synchronously on the UI thread.
+            let _ = unsafe { DeleteObject(previous.into()) };
         }
+        chrome::invalidate(self.preview);
     }
     pub(super) fn update_preview(&self) {
         let (home, enabled, tab, epoch) = {
@@ -391,7 +388,11 @@ impl Desktop {
             )
         };
         if home {
-            set_text(self.preview, &self.asset_detail());
+            if !self.images.bitmap.get().is_invalid() {
+                self.display_picture(HBITMAP::default());
+            }
+            self.set_inspector(self.asset_inspector_model());
+            return;
         }
         let selected = enabled.then(|| self.single()).flatten();
         let key = selected.map(|i| (tab, epoch, i));
@@ -402,8 +403,7 @@ impl Desktop {
             visuals::cancel(&self.visuals, &request);
         }
         self.images.preview_key.set(None);
-        let had_picture = self.has_picture();
-        if had_picture {
+        if !self.images.bitmap.get().is_invalid() {
             self.display_picture(HBITMAP::default());
         }
         if !enabled {
@@ -412,49 +412,105 @@ impl Desktop {
         let record = selected.and_then(|i| self.record(i));
         let Some(record) = record else {
             let count = send(self.list, LVM_GETSELECTEDCOUNT, 0, 0);
-            let desc = if count > 1 {
-                format!("已选择 {count} 项")
+            let model = if count > 1 {
+                inspector::InspectorModel {
+                    title: format!("已选择 {count} 项"),
+                    subtitle: Some("支持批量复制、导出或拖出到资源管理器".into()),
+                    badge: Some(("多选".into(), inspector::BadgeTone::Accent)),
+                    ..Default::default()
+                }
             } else if count == 1 {
-                "正在读取文件详情…".into()
+                inspector::InspectorModel {
+                    title: "正在读取文件详情…".into(),
+                    ..Default::default()
+                }
             } else {
-                "选择文件可预览".into()
+                inspector::InspectorModel {
+                    title: "文件详情与预览".into(),
+                    subtitle: Some("选择任意文件或文件夹查看元数据和缩略图".into()),
+                    ..Default::default()
+                }
             };
-            set_text(self.preview, &desc);
-            if had_picture {
-                self.layout();
-            }
+            self.set_inspector(model);
             return;
         };
-        let desc = format!(
-            "{}\r\n\r\n{}\r\n分区：{} · {}\r\n大小：{}\r\n创建：{}\r\n修改：{}{}",
-            record.row.name,
-            record.row.path,
-            record.source.name,
-            if record.history {
-                "历史记录"
-            } else if record.online {
-                "在线"
-            } else {
-                "离线"
-            },
-            record.row.size.as_deref().unwrap_or("未知"),
-            files::file_date(record.row.created.as_deref()),
-            files::file_date(record.row.modified.as_deref()),
-            if record.partial {
-                "\r\n部分索引"
-            } else {
-                ""
-            }
-        );
-        set_text(self.preview, &desc);
-        self.images.preview_key.set(key);
-        if had_picture {
-            self.layout();
+        let (state_label, state_tone) = if record.history {
+            ("历史记录", inspector::BadgeTone::Warning)
+        } else if record.online {
+            ("在线", inspector::BadgeTone::Success)
+        } else {
+            ("离线", inspector::BadgeTone::Muted)
+        };
+        let is_folder = record.row.kind == "folder";
+        let mut warnings = vec![];
+        if record.partial {
+            warnings.push("此目录仅有部分索引，可能缺少未扫描的子项。".into());
         }
-        if record.row.kind == "folder" {
+        let mut actions = vec![];
+        if record.online {
+            actions.push(inspector::InspectorAction {
+                command_id: files::OPEN,
+                label: "打开",
+                enabled: true,
+            });
+            actions.push(inspector::InspectorAction {
+                command_id: files::LOCATE,
+                label: "定位",
+                enabled: true,
+            });
+            if !is_folder {
+                actions.push(inspector::InspectorAction {
+                    command_id: REBUILD_THUMBNAIL,
+                    label: "补建缩略图",
+                    enabled: true,
+                });
+            } else {
+                actions.push(inspector::InspectorAction {
+                    command_id: files::COPY_PATH,
+                    label: "复制路径",
+                    enabled: true,
+                });
+            }
+        } else {
+            actions.push(inspector::InspectorAction {
+                command_id: files::COPY_PATH,
+                label: "复制路径",
+                enabled: true,
+            });
+        }
+        let base_model = inspector::InspectorModel {
+            title: record.row.name.clone(),
+            subtitle: Some(if is_folder {
+                "文件夹".into()
+            } else {
+                record.row.size.clone().unwrap_or_else(|| "大小未知".into())
+            }),
+            badge: Some((
+                format!("{} · {state_label}", record.source.name),
+                state_tone,
+            )),
+            capacity: None,
+            thumbnail_caption: (!is_folder).then(|| "正在读取缩略图…".into()),
+            fields: vec![
+                ("完整路径".into(), record.row.path.clone()),
+                (
+                    "修改时间".into(),
+                    files::file_date(record.row.modified.as_deref()),
+                ),
+                (
+                    "创建时间".into(),
+                    files::file_date(record.row.created.as_deref()),
+                ),
+            ],
+            warnings,
+            copy_path: Some(record.row.path.clone()),
+            actions,
+        };
+        self.set_inspector(base_model.clone());
+        self.images.preview_key.set(key);
+        if is_folder {
             return;
         }
-        set_text(self.preview, &format!("{desc}\r\n\r\n正在读取缩略图…"));
         let request = self.image_id("preview");
         self.images.preview_request.replace(Some(request.clone()));
         let paths = self.paths();
@@ -480,12 +536,14 @@ impl Desktop {
                     return;
                 }
                 app.images.preview_request.take();
+                let mut model = base_model;
                 match result {
                     Ok((image, Some(raster))) => {
                         match bitmap(&raster, 232) {
                             Ok(bm) => app.display_picture(bm),
                             Err(e) => {
-                                set_text(app.preview, &format!("{desc}\r\n缩略图无法显示：{e:#}"));
+                                model.thumbnail_caption = Some(format!("缩略图无法显示：{e:#}"));
+                                app.set_inspector(model);
                                 return;
                             }
                         }
@@ -494,32 +552,28 @@ impl Desktop {
                         } else if image.source == "local_cache" {
                             "缓存缩略图"
                         } else {
-                            "缩略图"
+                            "系统缩略图"
                         };
-                        set_text(
-                            app.preview,
-                            &format!(
-                                "{desc}\r\n\r\n{state}{}",
-                                image.warning.map_or(String::new(), |w| format!(" · {w}"))
-                            ),
-                        );
+                        model.thumbnail_caption = Some(format!(
+                            "{state}{}",
+                            image.warning.map_or(String::new(), |w| format!(" · {w}"))
+                        ));
                     }
-                    Ok((image, None)) => set_text(
-                        app.preview,
-                        &format!(
-                            "{desc}\r\n\r\n{}",
+                    Ok((image, None)) => {
+                        model.thumbnail_caption = Some(
                             if image.historical {
                                 "离线，暂无缓存缩略图"
                             } else {
                                 "此格式暂无缩略图"
                             }
-                        ),
-                    ),
+                            .into(),
+                        );
+                    }
                     Err(e) => {
-                        set_text(app.preview, &format!("{desc}\r\n\r\n缩略图读取失败：{e:#}"))
+                        model.thumbnail_caption = Some(format!("缩略图读取失败：{e:#}"));
                     }
                 }
-                app.layout();
+                app.set_inspector(model);
             },
         );
     }
@@ -547,141 +601,6 @@ impl Desktop {
                 Err(e) => info(app.hwnd, "缩略图补建失败", &e),
             }
         });
-    }
-    pub(super) fn cache_settings(&self) {
-        let visuals = self.visuals.clone();
-        let paths = self.paths();
-        self.spawn(
-            async move { visuals::cache_status(&visuals, paths).await },
-            |app, result| {
-                let data = match result {
-                    Ok(data) => data,
-                    Err(e) => {
-                        info(app.hwnd, "图片缓存读取失败", &e);
-                        return;
-                    }
-                };
-                let stats = data.stats;
-                let draft = data.thumbnail_types;
-                let title = format!(
-                    "图片缓存 · {} 项 · {:.2} GB",
-                    stats.files,
-                    stats.used_bytes as f64 / 1_000_000_000.0
-                );
-                let choices = vec!["保存设置".into(), "清空缓存".into(), "查看剩余空间".into()];
-                let Some(mut fields) = app.ask(
-                    &title,
-                    &[
-                        Field::Choice("操作", choices, 0),
-                        Field::Edit(
-                            "容量上限（GB）",
-                            stats.limit_bytes.map_or(String::new(), |n| {
-                                (n as f64 / 1_000_000_000.0).to_string()
-                            }),
-                        ),
-                        Field::Check("不限容量", stats.limit_bytes.is_none()),
-                        Field::Check("图片", draft.images),
-                        Field::Check("视频", draft.videos),
-                        Field::Check("文档", draft.documents),
-                        Field::Edit("自定义扩展名", draft.extensions.join(",")),
-                    ],
-                ) else {
-                    return;
-                };
-                let action = fields.choice();
-                if action == 2 {
-                    info(
-                        app.hwnd,
-                        "图片缓存占用",
-                        &format!(
-                            "已用 {:.2} GB\n剩余空间：{}\n等待 {} · 处理中 {}",
-                            stats.used_bytes as f64 / 1_000_000_000.0,
-                            stats.free_bytes.map_or("未知".into(), |bytes| format!(
-                                "{:.2} GB",
-                                bytes as f64 / 1_000_000_000.0
-                            )),
-                            data.waiting,
-                            data.active
-                        ),
-                    );
-                    return;
-                }
-                if action == 1
-                    && !confirm(
-                        app.hwnd,
-                        "清空图片缓存",
-                        "删除图片缓存中的缩略图？离线图片需要重新生成后才能预览。",
-                    )
-                {
-                    return;
-                }
-                let capacity = fields.text();
-                let unlimited = fields.check();
-                let (images, videos, documents) = (fields.check(), fields.check(), fields.check());
-                let extension_text = fields.text();
-                let progress = app.sender.clone();
-                let mut last = std::time::Instant::now();
-                let notify = move |work: crate::visual_cache::Progress| {
-                    if work.processed == work.total || last.elapsed().as_millis() >= 100 {
-                        last = std::time::Instant::now();
-                        let _ = progress.send(Box::new(move |app| {
-                            app.status(&format!(
-                                "正在整理图片缓存 {} / {}",
-                                work.processed, work.total
-                            ))
-                        }));
-                    }
-                };
-                let paths = app.paths();
-                let visuals = app.visuals.clone();
-                app.status("正在更新图片缓存…");
-                app.spawn(
-                    async move {
-                        if action == 1 {
-                            return visuals::cache_clear(&visuals, paths, notify)
-                                .await
-                                .map_err(anyhow::Error::msg);
-                        }
-                        let mut types = stashfinder_core::file_operations::ThumbnailTypes {
-                            images,
-                            videos,
-                            documents,
-                            extensions: dialogs::extensions(&extension_text)?,
-                        };
-                        types.normalize()?;
-                        let limit = if unlimited {
-                            None
-                        } else {
-                            let bytes =
-                                capacity.trim().parse::<f64>().context("容量需要填写数字")?
-                                    * 1_000_000_000.0;
-                            ensure!(
-                                bytes.is_finite() && (1.0..=u64::MAX as f64).contains(&bytes),
-                                "容量上限超出范围"
-                            );
-                            Some(bytes.round() as u64)
-                        };
-                        if stats.limit_bytes != limit {
-                            visuals::cache_limit(&visuals, paths.clone(), limit, notify)
-                                .await
-                                .map_err(anyhow::Error::msg)?;
-                        }
-                        visuals::thumbnail_types(&visuals, paths, types)
-                            .await
-                            .map_err(anyhow::Error::msg)
-                    },
-                    |app, result| match result {
-                        Ok(_) => {
-                            app.images.preview_key.set(None);
-                            app.set_images(0);
-                            app.present(true);
-                            app.status("图片缓存已更新");
-                        }
-                        Err(e) => info(app.hwnd, "图片缓存未能完成更新", &format!("{e:#}")),
-                    },
-                );
-            },
-        );
     }
     pub(super) fn analyze_files(&self, selected: Option<stashfinder_core::assets::Asset>) {
         let mounted = self

@@ -5,10 +5,7 @@ pub(super) use windows::{
         Graphics::Gdi::{
             COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, GetSysColorBrush, HBITMAP,
         },
-        System::{
-            LibraryLoader::GetModuleHandleW,
-            SystemServices::{SS_ETCHEDHORZ, SS_LEFTNOWORDWRAP},
-        },
+        System::LibraryLoader::GetModuleHandleW,
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::{HSTRING, PCWSTR, PWSTR, w},
@@ -164,7 +161,6 @@ pub(super) enum Field {
     Check(&'static str, bool),
     Choice(&'static str, Vec<String>, usize),
     Registration(Vec<(String, String)>),
-    Label(String),
 }
 
 #[derive(Debug)]
@@ -208,8 +204,8 @@ const EDIT_REGISTRATION_NAME: usize = 1000;
 impl Field {
     fn height(&self) -> i32 {
         match self {
-            Self::Registration(_) => 118,
-            _ => 16,
+            Self::Registration(_) => 232,
+            _ => 32,
         }
     }
 }
@@ -218,6 +214,7 @@ struct Form<'a> {
     title: &'a str,
     fields: &'a [Field],
     children: Vec<HWND>,
+    font: windows::Win32::Graphics::Gdi::HFONT,
     result: Option<Result<Values>>,
 }
 
@@ -226,9 +223,10 @@ pub(super) fn form(owner: HWND, title: &str, fields: &[Field]) -> Result<Option<
         title,
         fields,
         children: vec![],
+        font: windows::Win32::Graphics::Gdi::HFONT::default(),
         result: None,
     };
-    // DialogBox consumes the standard template synchronously, with no menu, custom class, or font.
+    // DialogBox consumes the standard template synchronously; actual pixel geometry is set in WM_INITDIALOG.
     #[repr(C, align(4))]
     struct Template(DLGTEMPLATE, [u16; 3]);
     let template = Template(
@@ -242,8 +240,8 @@ pub(super) fn form(owner: HWND, title: &str, fields: &[Field]) -> Result<Option<
             cdit: 0,
             x: 0,
             y: 0,
-            cx: 264,
-            cy: (28 + fields.iter().map(Field::height).sum::<i32>()) as i16,
+            cx: 260,
+            cy: 120,
         },
         [0; 3],
     );
@@ -342,13 +340,13 @@ unsafe extern "system" fn form_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                         .fields
                         .iter()
                         .zip(&form.children)
-                        .filter_map(|(field, &h)| match field {
-                            Field::Edit(..) => Some(Value::Text(text(h))),
-                            Field::Check(..) => Some(Value::Check(checked(h))),
+                        .map(|(field, &h)| match field {
+                            Field::Edit(..) => Value::Text(text(h)),
+                            Field::Check(..) => Value::Check(checked(h)),
                             Field::Choice(..) => {
-                                Some(Value::Choice(send(h, CB_GETCURSEL, 0, 0).max(0) as usize))
+                                Value::Choice(send(h, CB_GETCURSEL, 0, 0).max(0) as usize)
                             }
-                            Field::Registration(rows) => Some(Value::Registration(
+                            Field::Registration(rows) => Value::Registration(
                                 (0..rows.len())
                                     .filter(|&i| {
                                         send(h, LVM_GETITEMSTATE, i, LVIS_STATEIMAGEMASK.0 as isize)
@@ -356,8 +354,7 @@ unsafe extern "system" fn form_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                                     })
                                     .map(|i| (i, registration_name(h, i)))
                                     .collect(),
-                            )),
-                            Field::Label(_) => None,
+                            ),
                         })
                         .collect::<Vec<_>>();
                     if let Some(Value::Registration(selected)) =
@@ -384,6 +381,17 @@ unsafe extern "system" fn form_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                 let _ = EndDialog(hwnd, 0);
                 1
             }
+            WM_NCDESTROY => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Form<'_>;
+                if !ptr.is_null() {
+                    let form = &mut *ptr;
+                    if !form.font.is_invalid() {
+                        let _ = windows::Win32::Graphics::Gdi::DeleteObject(form.font.into());
+                        form.font = windows::Win32::Graphics::Gdi::HFONT::default();
+                    }
+                }
+                0
+            }
             _ => 0,
         }
     }
@@ -402,25 +410,45 @@ fn registration_name(list: HWND, row: usize) -> String {
 
 fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
     set_text(hwnd, form.title);
-    let mut unit = RECT {
-        right: 4,
-        bottom: 8,
-        ..Default::default()
+    // SAFETY: Queries this modal dialog's live DPI and applies modern system message font.
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let font = super::theme::create_message_font(dpi);
+    form.font = font;
+    let px = |n: i32| n * dpi as i32 / 96;
+    let content_w = px(468);
+    let total_fields_h: i32 = form.fields.iter().map(|f| px(f.height())).sum();
+    let client_h = px(20) + total_fields_h + px(54);
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right: content_w,
+        bottom: client_h,
     };
-    // SAFETY: Windows supplies this dialog's font units.
-    unsafe { MapDialogRect(hwnd, &mut unit)? };
-    let px = |x| x * unit.right / 4;
-    let py = |y| y * unit.bottom / 8;
-    let mut y = 7;
+    // SAFETY: Computes outer window rect from desired client dimensions and centers over owner.
+    unsafe {
+        let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
+        let ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+        let _ = AdjustWindowRectExForDpi(&mut frame, style, false, ex, dpi);
+        let win_w = frame.right - frame.left;
+        let win_h = frame.bottom - frame.top;
+        let mut x = 120;
+        let mut y = 120;
+        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+            let mut own = RECT::default();
+            if GetWindowRect(owner, &mut own).is_ok() {
+                x = own.left + ((own.right - own.left) - win_w) / 2;
+                y = own.top + ((own.bottom - own.top) - win_h) / 2;
+            }
+        }
+        let _ = SetWindowPos(hwnd, None, x.max(20), y.max(20), win_w, win_h, SWP_NOZORDER);
+    }
+
+    let pad = px(16);
+    let label_w = px(142);
+    let mut y = px(14);
     for (i, field) in form.fields.iter().enumerate() {
         let id = 10 + i;
         let (label, control, height, full) = match field {
-            Field::Label(label) => (
-                "",
-                child(hwnd, id, w!("STATIC"), label, 0, false)?,
-                14,
-                true,
-            ),
             Field::Edit(label, value) => (
                 *label,
                 child(
@@ -428,10 +456,10 @@ fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
                     id,
                     w!("EDIT"),
                     value,
-                    WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
-                    true,
+                    WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+                    false,
                 )?,
-                13,
+                px(26),
                 false,
             ),
             Field::Check(label, value) => {
@@ -444,7 +472,7 @@ fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
                     false,
                 )?;
                 check(control, *value);
-                (*label, control, 14, true)
+                (*label, control, px(24), true)
             }
             Field::Choice(label, options, selected) => {
                 let control = child(
@@ -456,7 +484,8 @@ fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
                     false,
                 )?;
                 combo_fill(control, options, *selected);
-                (*label, control, 130, false)
+                send(control, CB_SETITEMHEIGHT, usize::MAX, px(22) as isize);
+                (*label, control, px(200), false)
             }
             Field::Registration(rows) => {
                 let list = child(
@@ -464,12 +493,14 @@ fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
                     id,
                     WC_LISTVIEWW,
                     "可登记分区",
-                    WS_TABSTOP.0 | LVS_REPORT | LVS_SINGLESEL,
-                    true,
+                    WS_TABSTOP.0 | WS_BORDER.0 | LVS_REPORT | LVS_SINGLESEL,
+                    false,
                 )?;
                 let style = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
                 send(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, style as isize);
-                for (i, (label, width)) in [("名称", 96), ("分区", 148)].into_iter().enumerate()
+                super::theme::apply_explorer_theme(list);
+                super::theme::set_font(list, font);
+                for (i, (label, width)) in [("名称", 148), ("分区", 268)].into_iter().enumerate()
                 {
                     let text = HSTRING::from(label);
                     let column = LVCOLUMNW {
@@ -494,17 +525,26 @@ fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
                     item.pszText = PWSTR(label.as_ptr().cast_mut());
                     send(list, LVM_SETITEMTEXTW, i, (&raw const item) as isize);
                 }
+                let edit_y = y + px(194);
                 let label = child(hwnd, 0, w!("STATIC"), "登记名称", 0, false)?;
-                place(label, px(8), py(y + 100), px(54), py(14));
+                super::theme::set_font(label, font);
+                place(label, pad, edit_y + px(4), px(74), px(22));
                 let edit = child(
                     hwnd,
                     EDIT_REGISTRATION_NAME,
                     w!("EDIT"),
                     "",
-                    WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
-                    true,
+                    WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+                    false,
                 )?;
-                place(edit, px(65), py(y + 98), px(190), py(15));
+                super::theme::set_font(edit, font);
+                place(
+                    edit,
+                    pad + px(80),
+                    edit_y,
+                    content_w - 2 * pad - px(80),
+                    px(26),
+                );
                 send(edit, EM_SETLIMITTEXT, 256, 0);
                 let flags = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
                 let selected = LVITEMW {
@@ -513,19 +553,23 @@ fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
                     ..Default::default()
                 };
                 send(list, LVM_SETITEMSTATE, 0, (&raw const selected) as isize);
-                ("", list, 94, true)
+                ("", list, px(184), true)
             }
         };
+        super::theme::set_font(control, font);
         if !full {
-            let label = child(hwnd, 0, w!("STATIC"), label, 0, false)?;
-            place(label, px(8), py(y + 2), px(93), py(12));
+            let label_hwnd = child(hwnd, 0, w!("STATIC"), label, 0, false)?;
+            super::theme::set_font(label_hwnd, font);
+            place(label_hwnd, pad, y + px(4), label_w - px(8), px(22));
         }
-        let x = if full { 8 } else { 103 };
-        place(control, px(x), py(y), px(256 - x), py(height));
+        let x = if full { pad } else { pad + label_w };
+        place(control, x, y, content_w - pad - x, height);
         form.children.push(control);
-        y += field.height();
+        y += px(field.height());
     }
-    let y = py(y + 1);
+    let btn_y = client_h - px(40);
+    let btn_w = px(88);
+    let btn_h = px(28);
     let ok = child(
         hwnd,
         IDOK.0 as usize,
@@ -542,8 +586,10 @@ fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
         WS_TABSTOP.0,
         false,
     )?;
-    place(ok, px(145), y, px(52), py(14));
-    place(cancel, px(204), y, px(52), py(14));
+    super::theme::set_font(ok, font);
+    super::theme::set_font(cancel, font);
+    place(ok, content_w - pad - 2 * btn_w - px(8), btn_y, btn_w, btn_h);
+    place(cancel, content_w - pad - btn_w, btn_y, btn_w, btn_h);
     send(hwnd, DM_SETDEFID, IDOK.0 as usize, 0);
     Ok(())
 }

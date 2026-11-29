@@ -1,12 +1,21 @@
+mod chrome;
 mod controls;
 mod dialogs;
 mod files;
 mod images;
+mod inspector;
 mod library;
+mod modals;
 mod operations;
 mod state;
+mod theme;
 
-use self::{controls::*, state::*};
+use self::{
+    chrome::{ButtonKind, SPLITTER_PREVIEW_ID, SPLITTER_TREE_ID},
+    controls::*,
+    state::*,
+    theme::{Glyphs, LayoutPrefs, Theme},
+};
 use crate::{
     preferences::{self, Preferences},
     runtime,
@@ -21,7 +30,13 @@ use std::{
     rc::Rc,
     sync::mpsc::{Receiver, Sender},
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::{
+    Graphics::Gdi::{
+        BeginPaint, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, EndPaint, HDC,
+        PAINTSTRUCT, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    },
+    UI::Shell::{DefSubclassProc, SetWindowSubclass},
+};
 
 const DRAIN: u32 = WM_APP + 10;
 const TRAY: u32 = WM_APP + 11;
@@ -57,18 +72,25 @@ const SHORTCUTS: usize = 226;
 const REFRESH_DEVICES: usize = 227;
 const PARTITION_ACTIONS: usize = 228;
 const TASK_ACTIONS: usize = 229;
-const OVERVIEW: usize = 236;
 const GROUP_ASSETS: usize = 237;
 
 type Callback = Box<dyn FnOnce(&Desktop) + Send>;
 
 struct Desktop {
     hwnd: HWND,
-    overview: HWND,
+    theme: RefCell<Theme>,
+    layout_prefs: RefCell<LayoutPrefs>,
     tab_strip: HWND,
-    add: HWND,
-    tab_divider: HWND,
-    pressed_tab_close: Cell<Option<usize>>,
+    tab_strip_state: RefCell<chrome::TabStripState>,
+    breadcrumbs_state: chrome::BreadcrumbsState,
+    splitter_tree: HWND,
+    splitter_preview: HWND,
+    splitter_tree_state: chrome::SplitterState,
+    splitter_preview_state: chrome::SplitterState,
+    query_frame: Cell<RECT>,
+    query_focused: Cell<bool>,
+    command_bar_bottom: Cell<i32>,
+    preview_area: Cell<RECT>,
     list: HWND,
     query: HWND,
     submit: HWND,
@@ -90,8 +112,10 @@ struct Desktop {
     task_resume: HWND,
     tree: HWND,
     preview: HWND,
-    picture: HWND,
+    inspector_state: inspector::InspectorState,
+    inspector_buttons: [HWND; 3],
     status: HWND,
+    status_right: RefCell<String>,
     tabs: RefCell<Tabs>,
     snapshot: RefCell<Snapshot>,
     asset_rows: RefCell<Vec<library::AssetRow>>,
@@ -165,10 +189,13 @@ pub(super) fn run() -> Result<()> {
             dwICC: ICC_LISTVIEW_CLASSES
                 | ICC_TAB_CLASSES
                 | ICC_TREEVIEW_CLASSES
-                | ICC_PROGRESS_CLASS,
+                | ICC_PROGRESS_CLASS
+                | ICC_BAR_CLASSES,
         })
         .ok()?;
         let hinstance = instance()?;
+        chrome::register_classes(hinstance)?;
+        inspector::register_inspector_class(hinstance)?;
         let class = w!("StashFinderWorkspace");
         ensure!(
             RegisterClassW(&WNDCLASSW {
@@ -198,6 +225,7 @@ pub(super) fn run() -> Result<()> {
             Some(hinstance),
             None,
         )?;
+        theme::apply_dwm_chrome(hwnd, theme::LIGHT.tab_strip_bg);
         let window = Rc::new(Desktop::new(hwnd, config, local)?);
         DESKTOP.set(Some(window.clone()));
         window.rebuild_tabs();
@@ -252,6 +280,16 @@ unsafe extern "system" fn search_edit(
         app.composing.set(true);
         app.pending_input.set(false);
     }
+    if matches!(message, WM_SETFOCUS | WM_KILLFOCUS)
+        && let Some(app) = &app
+    {
+        app.query_focused.set(message == WM_SETFOCUS);
+        let rect = app.query_frame.get();
+        // SAFETY: Requests repaint of the parent window's rounded search box frame.
+        let _ = unsafe {
+            windows::Win32::Graphics::Gdi::InvalidateRect(Some(app.hwnd), Some(&rect), false)
+        };
+    }
     // SAFETY: Forward the edit's message to the original control before reading composed text.
     let result = unsafe { DefSubclassProc(hwnd, message, w, l) };
     if message == WM_IME_ENDCOMPOSITION
@@ -263,72 +301,34 @@ unsafe extern "system" fn search_edit(
     result
 }
 
-unsafe extern "system" fn tab_mouse(
-    hwnd: HWND,
-    message: u32,
-    w: WPARAM,
-    l: LPARAM,
-    _: usize,
-    _: usize,
-) -> LRESULT {
-    if matches!(
-        message,
-        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP | WM_CAPTURECHANGED
-    ) && let Some(app) = DESKTOP.with(|desktop| desktop.borrow().clone())
-    {
-        let point = POINT {
-            x: i32::from(l.0 as i16),
-            y: i32::from((l.0 >> 16) as i16),
-        };
-        match message {
-            WM_LBUTTONDOWN => {
-                if let Some(index) = app.tab_close_at(point) {
-                    app.pressed_tab_close.set(Some(index));
-                    // SAFETY: The tab strip captures its own button gesture until release.
-                    let _ = unsafe { SetCapture(hwnd) };
-                    return LRESULT(0);
-                }
-            }
-            WM_LBUTTONUP => {
-                if let Some(index) = app.pressed_tab_close.take() {
-                    // SAFETY: The handler is running on the thread that acquired capture.
-                    let _ = unsafe { ReleaseCapture() };
-                    if app.tab_close_at(point) == Some(index) {
-                        app.close_at(index);
-                    }
-                    return LRESULT(0);
-                }
-            }
-            WM_MBUTTONUP => {
-                if let Some(index) = app.tab_at(point) {
-                    app.close_at(index);
-                }
-                return LRESULT(0);
-            }
-            _ => app.pressed_tab_close.set(None),
-        }
-    }
-    // SAFETY: The tab control's original procedure handles all other input.
-    unsafe { DefSubclassProc(hwnd, message, w, l) }
-}
-
 impl Desktop {
     fn new(hwnd: HWND, config: PathBuf, local_path: PathBuf) -> Result<Self> {
         let config_path = config.join("preferences.json");
         let prefs = preferences::read(&config_path);
         let preference_error = prefs.as_ref().err().map(|e| format!("设置读取失败：{e:#}"));
         let preferences = prefs.unwrap_or_default();
+        // SAFETY: Queries the live workspace window's DPI.
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+        let theme = Theme::new(dpi);
+        let layout_prefs = LayoutPrefs::load(&config);
         let (sender, receiver) = std::sync::mpsc::channel();
         let make = |id, class, title, style, edge| child(hwnd, id, class, title, style, edge);
-        let button = |id, title| make(id, w!("BUTTON"), title, WS_TABSTOP.0, false);
-        let task_group = |i: usize| {
-            make(
+        let flat_button =
+            |id, title, kind, icon: Option<fn(Glyphs) -> &'static str>| -> Result<HWND> {
+                let btn = make(id, w!("BUTTON"), title, WS_TABSTOP.0, false)?;
+                chrome::install_flat_button(btn, kind, icon)?;
+                Ok(btn)
+            };
+        let task_group = |i: usize| -> Result<HWND> {
+            let btn = make(
                 library::TASK_GROUP_FIRST + i,
                 w!("BUTTON"),
                 library::TASK_GROUPS[i],
                 WS_TABSTOP.0 | BS_RADIOBUTTON as u32 | BS_PUSHLIKE as u32,
                 false,
-            )
+            )?;
+            chrome::install_flat_button(btn, ButtonKind::Pivot, None)?;
+            Ok(btn)
         };
         popup(
             hwnd,
@@ -418,7 +418,7 @@ impl Desktop {
             WC_LISTVIEWW,
             "工作区内容",
             WS_TABSTOP.0 | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
-            true,
+            false,
         )?;
         send(
             list,
@@ -426,42 +426,53 @@ impl Desktop {
             0,
             (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP) as isize,
         );
-        let tabs = Tabs::new(&preferences);
-        let status = make(
-            231,
-            w!("STATIC"),
-            preference_error.as_deref().unwrap_or(""),
-            SS_LEFTNOWORDWRAP.0,
+        theme::apply_explorer_theme(list);
+
+        let tree = make(
+            233,
+            WC_TREEVIEWW,
+            "目录树",
+            WS_TABSTOP.0 | TVS_HASBUTTONS | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT,
             false,
         )?;
+        theme::configure_tree(tree, dpi);
+
+        let group_assets = make(
+            GROUP_ASSETS,
+            w!("BUTTON"),
+            "按硬盘分组",
+            WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32 | BS_PUSHLIKE as u32,
+            false,
+        )?;
+        chrome::install_flat_button(group_assets, ButtonKind::Toggle, None)?;
+
+        let status = make(231, STATUSCLASSNAMEW, "", SBARS_SIZEGRIP, false)?;
+
+        let tabs = Tabs::new(&preferences);
         let result = Self {
             hwnd,
-            overview: make(
-                OVERVIEW,
-                w!("BUTTON"),
-                "概览",
-                WS_TABSTOP.0 | BS_RADIOBUTTON as u32 | BS_PUSHLIKE as u32,
-                false,
-            )?,
-            tab_strip: make(
-                232,
-                WC_TABCONTROLW,
-                "工作区标签页",
-                WS_TABSTOP.0 | TCS_HOTTRACK,
-                false,
-            )?,
-            add: button(NEW_BROWSE, "＋")?,
-            tab_divider: make(0, w!("STATIC"), "", SS_ETCHEDHORZ.0, false)?,
-            pressed_tab_close: Cell::new(None),
+            theme: RefCell::new(theme),
+            layout_prefs: RefCell::new(layout_prefs),
+            tab_strip: make(232, chrome::TAB_STRIP_CLASS, "工作区标签页", 0, false)?,
+            tab_strip_state: RefCell::default(),
+            breadcrumbs_state: chrome::BreadcrumbsState::default(),
+            splitter_tree: make(SPLITTER_TREE_ID, chrome::SPLITTER_CLASS, "", 0, false)?,
+            splitter_preview: make(SPLITTER_PREVIEW_ID, chrome::SPLITTER_CLASS, "", 0, false)?,
+            splitter_tree_state: chrome::SplitterState::default(),
+            splitter_preview_state: chrome::SplitterState::default(),
+            query_frame: Cell::new(RECT::default()),
+            query_focused: Cell::new(false),
+            command_bar_bottom: Cell::new(0),
+            preview_area: Cell::new(RECT::default()),
             list,
             query: make(
                 QUERY,
                 w!("EDIT"),
                 "",
                 WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
-                true,
+                false,
             )?,
-            submit: button(SUBMIT, "搜索")?,
+            submit: flat_button(SUBMIT, "搜索", ButtonKind::Toolbar, Some(Glyphs::search))?,
             scope: make(
                 SCOPE,
                 w!("COMBOBOX"),
@@ -469,21 +480,25 @@ impl Desktop {
                 WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0,
                 false,
             )?,
-            filter: button(FILTER, "筛选器…")?,
-            path: button(TAB_POPUP, "当前位置")?,
-            back: button(BACK, "后退")?,
-            forward: button(FORWARD, "前进")?,
-            up: button(UP, "上一级")?,
-            register: button(REGISTER, "登记分区…")?,
-            group_assets: make(
-                GROUP_ASSETS,
-                w!("BUTTON"),
-                "按硬盘分组",
-                WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32 | BS_PUSHLIKE as u32,
-                false,
+            filter: flat_button(FILTER, "筛选器", ButtonKind::Toolbar, Some(Glyphs::filter))?,
+            path: make(TAB_POPUP, chrome::BREADCRUMBS_CLASS, "当前位置", 0, false)?,
+            back: flat_button(BACK, "后退", ButtonKind::IconOnly, Some(Glyphs::back))?,
+            forward: flat_button(FORWARD, "前进", ButtonKind::IconOnly, Some(Glyphs::forward))?,
+            up: flat_button(UP, "上一级", ButtonKind::IconOnly, Some(Glyphs::up))?,
+            register: flat_button(REGISTER, "登记分区", ButtonKind::Primary, Some(Glyphs::add))?,
+            group_assets,
+            partition_actions: flat_button(
+                PARTITION_ACTIONS,
+                "操作",
+                ButtonKind::Toolbar,
+                Some(Glyphs::more),
             )?,
-            partition_actions: button(PARTITION_ACTIONS, "分区操作…")?,
-            task_actions: button(TASK_ACTIONS, "任务操作…")?,
+            task_actions: flat_button(
+                TASK_ACTIONS,
+                "更多",
+                ButtonKind::Toolbar,
+                Some(Glyphs::more),
+            )?,
             task_groups: [
                 task_group(0)?,
                 task_group(1)?,
@@ -498,31 +513,29 @@ impl Desktop {
                 false,
             )?,
             task_filter_options: RefCell::new(vec![]),
-            task_cancel: button(library::CANCEL_TASK, "取消任务")?,
-            task_retry: button(library::RETRY_TASK, "重试任务")?,
-            task_resume: button(library::RESUME, "继续分区…")?,
-            tree: make(
-                233,
-                WC_TREEVIEWW,
-                "目录树",
-                WS_TABSTOP.0 | TVS_HASLINES | TVS_HASBUTTONS | TVS_LINESATROOT,
-                true,
-            )?,
-            preview: make(
-                234,
-                w!("EDIT"),
-                "",
-                WS_VSCROLL.0 | ES_MULTILINE as u32 | ES_READONLY as u32,
-                true,
-            )?,
-            picture: make(
-                235,
-                w!("STATIC"),
-                "文件缩略图",
-                images::PICTURE_STYLE,
-                false,
-            )?,
+            task_cancel: flat_button(library::CANCEL_TASK, "取消", ButtonKind::Toolbar, None)?,
+            task_retry: flat_button(library::RETRY_TASK, "重试", ButtonKind::Toolbar, None)?,
+            task_resume: flat_button(library::RESUME, "继续分区", ButtonKind::Toolbar, None)?,
+            tree,
+            preview: make(234, inspector::INSPECTOR_CLASS, "详情与预览", 0, false)?,
+            inspector_state: inspector::InspectorState::default(),
+            inspector_buttons: [
+                flat_button(inspector::INSPECTOR_ACT_BASE, "", ButtonKind::Outline, None)?,
+                flat_button(
+                    inspector::INSPECTOR_ACT_BASE + 1,
+                    "",
+                    ButtonKind::Outline,
+                    None,
+                )?,
+                flat_button(
+                    inspector::INSPECTOR_ACT_BASE + 2,
+                    "",
+                    ButtonKind::Outline,
+                    None,
+                )?,
+            ],
             status,
+            status_right: RefCell::new(String::new()),
             tabs: RefCell::new(tabs),
             snapshot: RefCell::new(Snapshot::default()),
             asset_rows: RefCell::new(vec![]),
@@ -562,21 +575,72 @@ impl Desktop {
                 .enable_all()
                 .build()?,
         };
-        send(
-            result.query,
-            EM_SETCUEBANNER,
-            1,
-            w!("搜索文件名或路径…").as_ptr() as isize,
-        );
+        result.apply_theme_fonts();
+        result.update_query_cue();
+        result.refresh_status_right();
+        if let Some(error) = preference_error {
+            result.set_status_left(&error);
+        }
         // SAFETY: The subclass and its callbacks are confined to this UI thread.
         unsafe {
             SetWindowSubclass(result.query, Some(search_edit), 1, 0).ok()?;
-            SetWindowSubclass(result.tab_strip, Some(tab_mouse), 1, 0).ok()?;
         }
         if result.tray {
             result.tray_icon(true)?;
         }
         Ok(result)
+    }
+
+    fn apply_theme_fonts(&self) {
+        let theme = self.theme.borrow();
+        let dpi = theme.dpi as i32;
+        let px = |n: i32| n * dpi / 96;
+        for hwnd in [
+            self.list,
+            self.tree,
+            self.query,
+            self.scope,
+            self.task_partition_picker,
+            self.preview,
+            self.submit,
+            self.filter,
+            self.back,
+            self.forward,
+            self.up,
+            self.register,
+            self.group_assets,
+            self.partition_actions,
+            self.task_actions,
+            self.task_cancel,
+            self.task_retry,
+            self.task_resume,
+        ]
+        .into_iter()
+        .chain(self.task_groups)
+        .chain(self.inspector_buttons)
+        {
+            theme::set_font(hwnd, theme.regular);
+        }
+        theme::set_font(self.status, theme.small);
+        theme::configure_tree(self.tree, theme.dpi);
+        // Align ComboBox selection box height with 30px Win11 toolbar buttons.
+        let combo_h = px(24) as isize;
+        send(self.scope, CB_SETITEMHEIGHT, usize::MAX, combo_h);
+        send(
+            self.task_partition_picker,
+            CB_SETITEMHEIGHT,
+            usize::MAX,
+            combo_h,
+        );
+    }
+
+    pub(super) fn update_query_cue(&self) {
+        let cue = match self.tabs.borrow().active().pane {
+            Page::Overview => w!("搜索所有已登记分区…"),
+            Page::Browse(_) => w!("在当前目录搜索…"),
+            _ => w!("搜索文件名或路径…"),
+        };
+        send(self.query, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
     }
 
     fn spawn<T: Send + 'static>(
@@ -602,10 +666,33 @@ impl Desktop {
 
     fn message(&self, message: u32, w: WPARAM, l: LPARAM) -> Option<isize> {
         match message {
+            WM_ERASEBKGND => return Some(1),
+            WM_PAINT => {
+                self.paint();
+                return Some(0);
+            }
+            WM_CTLCOLOREDIT => {
+                let target = HWND(l.0 as *mut _);
+                if target == self.query {
+                    let dc = HDC(w.0 as *mut _);
+                    let theme = self.theme.borrow();
+                    // SAFETY: Configures crisp white background for the borderless search input.
+                    unsafe {
+                        SetTextColor(dc, theme.palette.text);
+                        SetBkColor(dc, theme.palette.input_bg);
+                    }
+                    return Some(theme.content_brush.0 as isize);
+                }
+                return None;
+            }
             WM_SIZE => self.layout(),
             WM_DPICHANGED => {
+                let dpi = (w.0 & 0xffff) as u32;
                 // SAFETY: WM_DPICHANGED supplies a recommended window rectangle.
                 let rect = unsafe { &*(l.0 as *const RECT) };
+                if self.theme.borrow_mut().update_dpi(dpi) {
+                    self.apply_theme_fonts();
+                }
                 place(
                     self.hwnd,
                     rect.left,
@@ -614,6 +701,9 @@ impl Desktop {
                     rect.bottom - rect.top,
                 );
                 self.layout();
+                chrome::invalidate(self.hwnd);
+                chrome::invalidate(self.tab_strip);
+                chrome::invalidate(self.path);
             }
             WM_TIMER if w.0 == TICK => self.tick(),
             WM_TIMER if w.0 == DEBOUNCE => {
@@ -625,15 +715,6 @@ impl Desktop {
             }
             WM_COMMAND => self.command(w.0 & 0xffff, w.0 >> 16),
             WM_NOTIFY => return self.notification(l),
-            WM_CONTEXTMENU if w.0 == self.overview.0 as usize => {
-                self.context_menu(
-                    &[
-                        (NEW_BROWSE, "新建浏览标签页"),
-                        (NEW_SEARCH, "新建搜索标签页"),
-                    ],
-                    None,
-                );
-            }
             WM_INITMENUPOPUP => self.update_menu(),
             DRAIN => {
                 while let Ok(callback) = self.receiver.try_recv() {
@@ -657,6 +738,109 @@ impl Desktop {
         Some(0)
     }
 
+    fn paint(&self) {
+        let mut ps = PAINTSTRUCT::default();
+        let mut client = RECT::default();
+        // SAFETY: Standard Win32 paint sequence for our main workspace window.
+        unsafe {
+            let dc = BeginPaint(self.hwnd, &mut ps);
+            let _ = GetClientRect(self.hwnd, &mut client);
+            let theme = self.theme.borrow();
+            let p = theme.palette;
+            let dpi = theme.dpi as i32;
+            let px = |n: i32| n * dpi / 96;
+            let cmd_bottom = self.command_bar_bottom.get();
+
+            // 1. Command bar surface (#F9FAFC) + crisp 1px bottom hairline.
+            theme::fill_solid(
+                dc,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: client.right,
+                    bottom: cmd_bottom,
+                },
+                p.chrome_bg,
+            );
+            if cmd_bottom > 0 {
+                theme::draw_line(
+                    dc,
+                    0,
+                    cmd_bottom - 1,
+                    client.right,
+                    cmd_bottom - 1,
+                    p.border,
+                );
+            }
+
+            // 2. Content surface (#FFFFFF) and soft preview panel tint (#FBFCFE).
+            theme::fill_solid(
+                dc,
+                RECT {
+                    left: 0,
+                    top: cmd_bottom,
+                    right: client.right,
+                    bottom: client.bottom,
+                },
+                p.content_bg,
+            );
+            let preview_area = self.preview_area.get();
+            if preview_area.right > preview_area.left && preview_area.bottom > preview_area.top {
+                theme::fill_solid(dc, preview_area, p.preview_bg);
+            }
+
+            // 3. Modern Windows 11 rounded search box frame around `self.query`.
+            let qf = self.query_frame.get();
+            if qf.right > qf.left && qf.bottom > qf.top {
+                let border = if self.query_focused.get() {
+                    p.control_border_hover
+                } else {
+                    p.control_border
+                };
+                theme::draw_rounded_box(dc, qf, px(4), p.input_bg, Some(border));
+                if self.query_focused.get() {
+                    // Iconic Win11 2px accent underline on focused text inputs.
+                    theme::fill_solid(
+                        dc,
+                        RECT {
+                            left: qf.left + px(2),
+                            top: qf.bottom - px(2),
+                            right: qf.right - px(2),
+                            bottom: qf.bottom,
+                        },
+                        p.accent,
+                    );
+                }
+                let mut icon_rect = RECT {
+                    left: qf.left + px(6),
+                    top: qf.top,
+                    right: qf.left + px(26),
+                    bottom: qf.bottom,
+                };
+                let mut glyph: Vec<u16> = theme.glyphs.search().encode_utf16().collect();
+                let old = SelectObject(dc, theme.icon.into());
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(
+                    dc,
+                    if self.query_focused.get() {
+                        p.accent
+                    } else {
+                        p.text_muted
+                    },
+                );
+                let _ = DrawTextW(
+                    dc,
+                    &mut glyph,
+                    &mut icon_rect,
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+                );
+                theme::restore_object(dc, old);
+            }
+
+            let _ = EndPaint(self.hwnd, &ps);
+        }
+    }
+
     fn command(&self, id: usize, event: usize) {
         match id {
             QUERY if event == EN_CHANGE as usize => self.queue_query(),
@@ -664,7 +848,6 @@ impl Desktop {
             library::TASK_PARTITION if event == CBN_SELCHANGE as usize => {
                 self.change_task_partition()
             }
-            OVERVIEW => self.activate(0),
             NEW_BROWSE => self.new_browse(None),
             NEW_SEARCH => self.new_search(String::new(), None),
             CLOSE_TAB => {
@@ -717,6 +900,11 @@ impl Desktop {
             TREE | BREADCRUMBS | PREVIEW => self.change_visibility(id),
             SHOW => self.restore(),
             images::REBUILD_THUMBNAIL => self.rebuild_thumbnail(),
+            id if (inspector::INSPECTOR_ACT_BASE..inspector::INSPECTOR_ACT_BASE + 3)
+                .contains(&id) =>
+            {
+                self.trigger_inspector_action(id - inspector::INSPECTOR_ACT_BASE);
+            }
             _ => {
                 if !self.library_command(id) {
                     self.file_command(id);
@@ -802,20 +990,6 @@ impl Desktop {
     fn notification(&self, l: LPARAM) -> Option<isize> {
         // SAFETY: WM_NOTIFY borrows the notification for this call. The source and code determine its type.
         let hdr = unsafe { &*(l.0 as *const NMHDR) };
-        if hdr.hwndFrom == self.tab_strip {
-            match hdr.code {
-                TCN_SELCHANGE => {
-                    let index = send(self.tab_strip, TCM_GETCURSEL, 0, 0);
-                    if index >= 0 {
-                        self.activate(index as usize + 1);
-                    }
-                }
-                NM_RCLICK => self.tab_context(),
-                NM_CLICK => {}
-                _ => return None,
-            }
-            return Some(0);
-        }
         self.files_notify(hdr, l)
     }
 
@@ -875,31 +1049,28 @@ impl Desktop {
             )
         };
         let toolbar = home || search || browse;
-        // SAFETY: This is the workspace's own live HWND.
-        let dpi = (unsafe { GetDpiForWindow(self.hwnd) } as i32).max(96);
-        let px = |n| n * dpi / 96;
+        let dpi = self.theme.borrow().dpi as i32;
+        let px = |n: i32| n * dpi / 96;
         let width = client.right;
-        let gap = px(8);
-        let control = px(28);
-        let mut y = gap;
-        let tab_height = px(34);
-        let tab_start = px(70);
-        let add_start = width - px(44);
-        place(self.overview, gap, y, px(55), tab_height);
-        place(
-            self.tab_strip,
-            tab_start,
-            y,
-            add_start - tab_start - gap,
-            tab_height,
-        );
-        place(self.add, add_start, y, px(36), tab_height);
-        y += tab_height + px(3);
-        place(self.tab_divider, gap, y, width - 2 * gap, px(2));
-        y += gap;
+
+        // 1. Edge-to-edge unified Windows 11 tab strip (row 1).
+        let tab_h = px(38);
+        place(self.tab_strip, 0, 0, width, tab_h);
+        self.ensure_active_tab_visible(self.tabs.borrow().active);
+        chrome::invalidate(self.tab_strip);
+
+        // 2. Single-row page command bar (row 2).
+        let cmd_h = px(44);
+        let cmd_bottom = tab_h + cmd_h;
+        self.command_bar_bottom.set(cmd_bottom);
+        let btn_h = px(30);
+        let cy = tab_h + (cmd_h - btn_h) / 2;
+        let pad_x = px(12);
+        let gap = px(6);
+
         for (control, visible) in [
             (self.query, toolbar),
-            (self.submit, toolbar),
+            (self.submit, home || search),
             (self.scope, search),
             (self.filter, search || browse),
             (self.register, home),
@@ -915,97 +1086,241 @@ impl Desktop {
             (self.up, browse),
             (self.path, browse && crumbs),
             (self.tree, tree),
+            (self.splitter_tree, tree),
+            (self.splitter_preview, preview),
             (self.preview, preview),
         ] {
             show(control, visible);
         }
-        for (i, group) in self.task_groups.into_iter().enumerate() {
+        for group in self.task_groups {
             show(group, tasks);
-            if tasks {
-                place(group, gap + i as i32 * px(77), y, px(71), control);
-            }
         }
-        if browse {
-            for (i, button) in [self.back, self.forward, self.up].into_iter().enumerate() {
-                place(button, gap + i as i32 * px(69), y, px(64), control);
-            }
-            place(self.path, px(219), y, width - px(227), control);
-            y += control + gap;
-        }
-        if toolbar {
-            let suffix = if home {
-                px(422)
-            } else if search {
-                px(308)
-            } else {
-                px(203)
+
+        let mut query_frame = RECT::default();
+        if home {
+            let reg_w = px(106);
+            let act_w = px(72);
+            let grp_w = px(96);
+            let sub_w = px(68);
+            let mut rx = width - pad_x;
+            rx -= reg_w;
+            place(self.register, rx, cy, reg_w, btn_h);
+            rx -= gap + act_w;
+            place(self.partition_actions, rx, cy, act_w, btn_h);
+            rx -= gap + grp_w;
+            place(self.group_assets, rx, cy, grp_w, btn_h);
+            rx -= px(10) + sub_w;
+            place(self.submit, rx, cy, sub_w, btn_h);
+            query_frame = RECT {
+                left: pad_x,
+                top: cy,
+                right: (rx - gap).max(pad_x + px(120)),
+                bottom: cy + btn_h,
             };
-            place(self.query, gap, y, width - suffix - gap, control);
-            place(self.submit, width - suffix + gap, y, px(68), control);
-            place(self.filter, width - px(112), y, px(103), control);
-            place(self.register, width - px(112), y, px(103), control);
-            place(self.group_assets, width - px(340), y, px(105), control);
-            place(self.partition_actions, width - px(226), y, px(105), control);
-            place(self.scope, width - px(226), y, px(109), px(200));
-            y += control + gap;
-        }
-        if tasks {
+        } else if search {
+            let flt_w = px(82);
+            let scope_w = px(176);
+            let sub_w = px(68);
+            let mut rx = width - pad_x;
+            rx -= flt_w;
+            place(self.filter, rx, cy, flt_w, btn_h);
+            rx -= gap + scope_w;
+            place(self.scope, rx, cy + px(1), scope_w, px(220));
+            rx -= px(8) + sub_w;
+            place(self.submit, rx, cy, sub_w, btn_h);
+            query_frame = RECT {
+                left: pad_x,
+                top: cy,
+                right: (rx - gap).max(pad_x + px(120)),
+                bottom: cy + btn_h,
+            };
+        } else if browse {
+            // Single-row Win11 File Explorer bar: [← → ↑] [Breadcrumbs Address Bar] [Search] [Filter]
+            let nav_w = px(30);
+            let nav_gap = px(2);
+            let mut lx = pad_x;
+            for btn in [self.back, self.forward, self.up] {
+                place(btn, lx, cy, nav_w, btn_h);
+                lx += nav_w + nav_gap;
+            }
+            lx += px(6);
+            let flt_w = px(78);
+            let mut rx = width - pad_x - flt_w;
+            place(self.filter, rx, cy, flt_w, btn_h);
+            let search_w = if crumbs {
+                (width / 4).clamp(px(190), px(300))
+            } else {
+                (rx - gap - lx).max(px(160))
+            };
+            rx -= gap + search_w;
+            query_frame = RECT {
+                left: rx.max(lx),
+                top: cy,
+                right: (rx + search_w).max(lx),
+                bottom: cy + btn_h,
+            };
+            if crumbs {
+                let path_w = (query_frame.left - gap - lx).max(px(120));
+                place(self.path, lx, cy, path_w, btn_h);
+            }
+        } else if tasks {
             self.update_task_filter_controls();
+            let widths = [px(74), px(52), px(64), px(52)];
+            let mut lx = pad_x;
+            for (i, group) in self.task_groups.into_iter().enumerate() {
+                place(group, lx, cy, widths[i], btn_h);
+                lx += widths[i] + px(2);
+            }
+            lx += px(8);
+            let more_w = px(68);
+            let res_w = px(82);
+            let ret_w = px(56);
+            let can_w = px(56);
+            let mut rx = width - pad_x;
+            rx -= more_w;
+            place(self.task_actions, rx, cy, more_w, btn_h);
+            rx -= px(4) + res_w;
+            place(self.task_resume, rx, cy, res_w, btn_h);
+            rx -= px(4) + ret_w;
+            place(self.task_retry, rx, cy, ret_w, btn_h);
+            rx -= px(4) + can_w;
+            place(self.task_cancel, rx, cy, can_w, btn_h);
+            let picker_w = (rx - px(10) - lx).clamp(px(110), px(200));
             place(
                 self.task_partition_picker,
-                gap + px(308),
-                y,
-                (width - px(324)).min(px(250)),
-                px(200),
+                lx,
+                cy + px(1),
+                picker_w,
+                px(220),
             );
-            y += control + gap;
-            for (i, button) in [
-                self.task_actions,
-                self.task_cancel,
-                self.task_retry,
-                self.task_resume,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                place(button, gap + px(115) * i as i32, y, px(106), control);
-            }
-            y += control + gap;
         }
-        let status = self.preferences.borrow().show_status_bar;
-        show(self.status, status);
-        let bottom = client.bottom - if status { px(30) } else { gap };
-        let left = if tree { px(210) } else { gap };
-        let right = if preview { px(308) } else { gap };
-        place(self.tree, gap, y, left - 2 * gap, bottom - y);
-        let with_picture = preview && !home && self.has_picture();
-        let image_height = if with_picture {
-            px(257).min((bottom - y).max(0) / 2)
-        } else {
-            0
+
+        self.query_frame.set(query_frame);
+        if toolbar && query_frame.right > query_frame.left {
+            // Vertically center single-line EDIT inside the Win11 rounded box with left icon padding.
+            let edit_h = px(18);
+            let edit_y = query_frame.top + (query_frame.bottom - query_frame.top - edit_h) / 2;
+            place(
+                self.query,
+                query_frame.left + px(28),
+                edit_y,
+                (query_frame.right - query_frame.left - px(36)).max(px(40)),
+                edit_h,
+            );
+        }
+
+        // 3. Native multi-part status bar at the bottom.
+        let show_status = self.preferences.borrow().show_status_bar;
+        show(self.status, show_status);
+        let status_h = if show_status { px(24) } else { 0 };
+        if show_status {
+            place(self.status, 0, client.bottom - status_h, width, status_h);
+            let right_w = px(240).min((width / 3).max(px(120)));
+            let parts = [width - right_w, -1];
+            send(
+                self.status,
+                SB_SETPARTS,
+                parts.len(),
+                parts.as_ptr() as isize,
+            );
+            let right_text = self.status_right.borrow().clone();
+            if !right_text.is_empty() {
+                let label = HSTRING::from(format!(" {right_text}"));
+                send(self.status, SB_SETTEXTW, 1, label.as_ptr() as isize);
+            }
+        }
+
+        // 4. Content panes separated by draggable vertical splitters.
+        let content_top = cmd_bottom;
+        let content_bottom = (client.bottom - status_h).max(content_top);
+        let content_h = content_bottom - content_top;
+        let logical_w = width * 96 / dpi.max(96);
+        let (logical_tree, logical_preview) = {
+            let prefs = self.layout_prefs.borrow();
+            theme::clamp_pane_widths(
+                logical_w,
+                tree,
+                preview,
+                prefs.tree_width,
+                prefs.preview_width,
+                5,
+            )
         };
-        show(self.picture, with_picture);
+        let splitter_w = px(5);
+        let tree_w = px(logical_tree);
+        let preview_w = px(logical_preview);
+
+        let mut list_left = 0;
+        if tree {
+            place(self.tree, 0, content_top, tree_w, content_h);
+            place(
+                self.splitter_tree,
+                tree_w,
+                content_top,
+                splitter_w,
+                content_h,
+            );
+            list_left = tree_w + splitter_w;
+        }
+
+        let mut list_right = width;
+        if preview {
+            let preview_left = (width - preview_w).max(list_left);
+            place(
+                self.splitter_preview,
+                (preview_left - splitter_w).max(list_left),
+                content_top,
+                splitter_w,
+                content_h,
+            );
+            list_right = (preview_left - splitter_w).max(list_left);
+            self.preview_area.set(RECT {
+                left: preview_left,
+                top: content_top,
+                right: width,
+                bottom: content_bottom,
+            });
+            self.layout_inspector_actions();
+        } else {
+            self.preview_area.set(RECT::default());
+            self.layout_inspector_actions();
+        }
+
         place(
-            self.picture,
-            width - right + gap,
-            y,
-            right - 2 * gap,
-            image_height,
+            self.list,
+            list_left,
+            content_top,
+            (list_right - list_left).max(0),
+            content_h,
         );
-        place(
-            self.preview,
-            width - right + gap,
-            y + image_height,
-            right - 2 * gap,
-            bottom - y - image_height,
-        );
-        place(self.list, left, y, width - left - right, bottom - y);
-        place(self.status, gap, bottom + gap / 2, width - 2 * gap, px(24));
+        chrome::invalidate(self.hwnd);
+        chrome::invalidate(self.preview);
+    }
+
+    pub(super) fn set_status_left(&self, text: &str) {
+        let label = HSTRING::from(format!(" {text}"));
+        send(self.status, SB_SETTEXTW, 0, label.as_ptr() as isize);
+    }
+
+    pub(super) fn set_status_right(&self, text: &str) {
+        *self.status_right.borrow_mut() = text.into();
+        let label = HSTRING::from(format!(" {text}"));
+        send(self.status, SB_SETTEXTW, 1, label.as_ptr() as isize);
+    }
+
+    pub(super) fn refresh_status_right(&self) {
+        let count = self.snapshot.borrow().assets.len();
+        let summary = if count == 0 {
+            "尚未登记分区".into()
+        } else {
+            format!("已登记 {count} 个分区")
+        };
+        self.set_status_right(&summary);
     }
 
     fn status(&self, text: &str) {
         self.tabs.borrow_mut().active_mut().status = text.into();
-        set_text(self.status, text);
+        self.set_status_left(text);
     }
 
     fn close(&self, force: bool) {

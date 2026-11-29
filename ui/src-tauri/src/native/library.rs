@@ -10,7 +10,7 @@ use stashfinder_core::{
 const RENAME: usize = 300;
 const REMOVE: usize = 301;
 const RETRY_ASSET: usize = 302;
-const INDEX: usize = 303;
+pub(super) const INDEX: usize = 303;
 pub(super) const CANCEL_TASK: usize = 304;
 pub(super) const RETRY_TASK: usize = 305;
 const PAUSE: usize = 306;
@@ -48,13 +48,13 @@ pub(super) const TASK_MENU: &[(usize, &str)] = &[
     (REFRESH, "刷新任务"),
 ];
 pub(super) const ASSET_COLUMNS: &[(&str, i32)] = &[
-    ("分区", 175),
-    ("物理硬盘", 175),
-    ("挂载点", 120),
-    ("文件系统", 87),
-    ("连接状态", 115),
-    ("容量", 148),
-    ("索引", 120),
+    ("分区", 150),
+    ("物理硬盘", 152),
+    ("挂载点", 96),
+    ("文件系统", 76),
+    ("连接状态", 104),
+    ("容量", 172),
+    ("索引", 108),
 ];
 pub(super) const TASK_COLUMNS: &[(&str, i32)] = &[
     ("分区", 156),
@@ -347,69 +347,257 @@ impl Desktop {
             _ => "".into(),
         }
     }
-    pub(super) fn asset_detail(&self) -> String {
+    pub(super) fn disk_group_header(&self, row: usize) -> Option<String> {
+        let rows = self.asset_rows.borrow();
+        let AssetRow::Disk(first) = *rows.get(row)? else {
+            return None;
+        };
+        let data = self.snapshot.borrow();
+        let disk_id = &data.assets.get(first)?.registration.disk_id;
+        let model = data.assets[first]
+            .registration
+            .observation
+            .model
+            .as_deref()
+            .unwrap_or("硬盘型号未知");
+        let count = data
+            .assets
+            .iter()
+            .filter(|a| &a.registration.disk_id == disk_id)
+            .count();
+        Some(format!("{model}  ·  {count} 个分区"))
+    }
+    pub(super) fn asset_connection_badge(&self, row: usize) -> (String, inspector::BadgeTone) {
+        let data = self.snapshot.borrow();
+        let Some(index) = self.partition_at(row) else {
+            return (String::new(), inspector::BadgeTone::Muted);
+        };
+        let Some(asset) = data.assets.get(index) else {
+            return (String::new(), inspector::BadgeTone::Muted);
+        };
+        let label = connection(asset).to_owned();
+        let tone = if asset.error.is_some() {
+            inspector::BadgeTone::Danger
+        } else {
+            match asset.registration.state.as_str() {
+                "preparing" => inspector::BadgeTone::Accent,
+                "historical" => inspector::BadgeTone::Warning,
+                _ => match asset.connection.as_str() {
+                    "online" => inspector::BadgeTone::Success,
+                    "offline" => inspector::BadgeTone::Muted,
+                    _ => inspector::BadgeTone::Warning,
+                },
+            }
+        };
+        (label, tone)
+    }
+    pub(super) fn asset_capacity_cell(&self, row: usize) -> (String, Option<f32>) {
+        let data = self.snapshot.borrow();
+        let Some(index) = self.partition_at(row) else {
+            return (String::new(), None);
+        };
+        let Some(asset) = data.assets.get(index) else {
+            return (String::new(), None);
+        };
+        match &asset.registration.observation.capacity {
+            Some(c) if c.total > 0 => {
+                let used = c.total.saturating_sub(c.free);
+                let ratio = (used as f64 / c.total as f64).clamp(0.0, 1.0) as f32;
+                (format!("{} / {}", bytes(used), bytes(c.total)), Some(ratio))
+            }
+            _ => ("未知".into(), None),
+        }
+    }
+    pub(super) fn asset_index_badge(&self, row: usize) -> (String, inspector::BadgeTone) {
+        let label = self.asset_cell(row, 6);
+        let tone = match label.as_str() {
+            "进行中" | "等待执行" => inspector::BadgeTone::Accent,
+            "已暂停" | "等待接入或恢复" | "等待确认" => inspector::BadgeTone::Warning,
+            "失败" | "已中断" => inspector::BadgeTone::Danger,
+            "索引已建立" => inspector::BadgeTone::Success,
+            _ => inspector::BadgeTone::Muted,
+        };
+        (label, tone)
+    }
+    pub(super) fn task_status_badge(&self, row: usize) -> (String, inspector::BadgeTone) {
+        let ids = self.visible_tasks.borrow();
+        let tasks = self.tasks.borrow();
+        let Some(task) = ids
+            .get(row)
+            .and_then(|id| tasks.iter().find(|t| &t.id == id))
+        else {
+            return (String::new(), inspector::BadgeTone::Muted);
+        };
+        let label = task_state(task).to_owned();
+        let tone = match task.state.as_str() {
+            "running" | "queued" => inspector::BadgeTone::Accent,
+            "completed" => inspector::BadgeTone::Success,
+            "failed" | "interrupted" => inspector::BadgeTone::Danger,
+            "waiting" | "needs_confirmation" => inspector::BadgeTone::Warning,
+            _ => inspector::BadgeTone::Muted,
+        };
+        (label, tone)
+    }
+    pub(super) fn asset_inspector_model(&self) -> inspector::InspectorModel {
         let snapshot = self.snapshot.borrow();
         let Some(asset) = self.selected_asset() else {
-            return if let Some(e) = &snapshot.error {
-                format!("设备读取失败：{e}\r\n按 F5 重试。")
-            } else {
-                format!(
-                    "已登记 {} 个分区\r\n涉及 {} 块硬盘\r\n\r\n双击分区可浏览，右键可管理分区。",
+            let disks = snapshot
+                .assets
+                .iter()
+                .map(|a| &a.registration.disk_id)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            let mut warnings = vec![];
+            if let Some(e) = &snapshot.error {
+                warnings.push(format!("设备读取失败：{e}（按 F5 重试）"));
+            }
+            return inspector::InspectorModel {
+                title: "已登记存储概览".into(),
+                subtitle: Some(format!(
+                    "已登记 {} 个分区 · 涉及 {} 块物理硬盘",
                     snapshot.assets.len(),
-                    snapshot
-                        .assets
-                        .iter()
-                        .map(|a| &a.registration.disk_id)
-                        .collect::<std::collections::HashSet<_>>()
-                        .len()
-                )
+                    disks
+                )),
+                badge: Some((
+                    if snapshot.error.is_some() {
+                        "设备读取异常".into()
+                    } else if snapshot.assets.is_empty() {
+                        "尚未登记分区".into()
+                    } else {
+                        "就绪".into()
+                    },
+                    if snapshot.error.is_some() {
+                        inspector::BadgeTone::Danger
+                    } else if snapshot.assets.is_empty() {
+                        inspector::BadgeTone::Muted
+                    } else {
+                        inspector::BadgeTone::Success
+                    },
+                )),
+                capacity: None,
+                thumbnail_caption: None,
+                fields: vec![(
+                    "使用提示".into(),
+                    if snapshot.assets.is_empty() {
+                        "点击上方「登记分区」选择需要纳入目录管理的硬盘分区。".into()
+                    } else {
+                        "选中分区可查看详情与容量；双击直接浏览目录，右键管理索引。".into()
+                    },
+                )],
+                warnings,
+                copy_path: None,
+                actions: if snapshot.assets.is_empty() {
+                    vec![inspector::InspectorAction {
+                        command_id: REGISTER,
+                        label: "登记分区…",
+                        enabled: true,
+                    }]
+                } else {
+                    vec![inspector::InspectorAction {
+                        command_id: REFRESH_DEVICES,
+                        label: "刷新设备",
+                        enabled: true,
+                    }]
+                },
             };
         };
         let r = &asset.registration;
         let o = &r.observation;
-        let last = date(r.last_seen);
-        let info = [
-            r.name.clone(),
-            format!("状态：{}", connection(&asset)),
-            format!("物理硬盘：{}", o.model.as_deref().unwrap_or("未知")),
-            format!(
-                "文件系统：{}",
-                o.identity.filesystem.as_deref().unwrap_or("未知")
+        let mounts = if asset.mounts.is_empty() {
+            o.mounts.join("、")
+        } else {
+            asset.mounts.join("、")
+        };
+        let badge_tone = if asset.error.is_some() {
+            inspector::BadgeTone::Danger
+        } else {
+            match r.state.as_str() {
+                "preparing" => inspector::BadgeTone::Accent,
+                "historical" => inspector::BadgeTone::Warning,
+                _ => match asset.connection.as_str() {
+                    "online" => inspector::BadgeTone::Success,
+                    "offline" => inspector::BadgeTone::Muted,
+                    _ => inspector::BadgeTone::Warning,
+                },
+            }
+        };
+        let capacity = o.capacity.as_ref().filter(|c| c.total > 0).map(|c| {
+            let used = c.total.saturating_sub(c.free);
+            inspector::CapacityInfo {
+                ratio: (used as f64 / c.total as f64).clamp(0.0, 1.0) as f32,
+                primary: format!("已用 {} / 共 {}", bytes(used), bytes(c.total)),
+                detail: format!(
+                    "剩余 {} · 采样于 {}",
+                    bytes(c.free),
+                    date(Some(c.sampled_at))
+                ),
+            }
+        });
+        let mut fields = vec![
+            (
+                "文件系统".into(),
+                o.identity
+                    .filesystem
+                    .clone()
+                    .unwrap_or_else(|| "未知".into()),
             ),
-            format!(
-                "挂载点：{}",
-                if asset.mounts.is_empty() {
-                    o.mounts.join("、")
+            (
+                "挂载点".into(),
+                if mounts.is_empty() {
+                    "未挂载".into()
                 } else {
-                    asset.mounts.join("、")
-                }
+                    mounts
+                },
             ),
-            format!("上次接入：{last}"),
-            format!("分区 ID：{}", r.partition_id),
-            format!("文件系统 ID：{}", r.filesystem_id),
+            ("上次接入".into(), date(r.last_seen)),
         ];
-        let mut lines = info.to_vec();
-        if let Some(c) = &o.capacity {
-            lines.push(format!(
-                "容量：{} 剩余 / {} 共计（{}）",
-                bytes(c.free),
-                bytes(c.total),
-                date(Some(c.sampled_at))
-            ));
-        }
         if let Some(index) = self
             .task_indexes
             .borrow()
             .iter()
             .find(|p| p.partition_id == r.partition_id)
         {
-            lines.push(format!("最近索引：{}", date(index.indexed_at)));
+            let mut idx_text = date(index.indexed_at);
             if index.paused {
-                lines.push("自动更新已暂停".into());
+                idx_text.push_str("（自动更新已暂停）");
             }
+            fields.push(("最近索引".into(), idx_text));
         }
-        lines.extend([asset.error, asset.capacity_error].into_iter().flatten());
-        lines.join("\r\n")
+        fields.push(("分区 ID".into(), r.partition_id.clone()));
+        fields.push(("文件系统 ID".into(), r.filesystem_id.clone()));
+        let warnings = [asset.error.clone(), asset.capacity_error.clone()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let can_browse = matches!(r.state.as_str(), "ready" | "historical");
+        let can_index = eligible(&asset) && snapshot.error.is_none();
+        inspector::InspectorModel {
+            title: r.name.clone(),
+            subtitle: Some(o.model.clone().unwrap_or_else(|| "物理硬盘型号未知".into())),
+            badge: Some((connection(&asset).into(), badge_tone)),
+            capacity,
+            thumbnail_caption: None,
+            fields,
+            warnings,
+            copy_path: None,
+            actions: vec![
+                inspector::InspectorAction {
+                    command_id: files::OPEN,
+                    label: "浏览",
+                    enabled: can_browse,
+                },
+                inspector::InspectorAction {
+                    command_id: INDEX,
+                    label: "索引设置",
+                    enabled: can_index,
+                },
+                inspector::InspectorAction {
+                    command_id: ANALYZE,
+                    label: "分析文件",
+                    enabled: r.state == "ready",
+                },
+            ],
+        }
     }
     pub(super) fn refresh_assets(&self, refresh: bool) {
         if self.assets_pending.replace(true) {
@@ -464,6 +652,7 @@ impl Desktop {
                     {
                         app.show_search_scope();
                     }
+                    app.refresh_status_right();
                 }
                 Err(e) => {
                     let error = format!("无法读取分区：{e:#}");

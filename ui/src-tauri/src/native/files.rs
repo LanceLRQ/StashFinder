@@ -167,34 +167,7 @@ impl Columns {
 
 impl Desktop {
     pub(super) fn rebuild_tabs(&self) {
-        let (titles, active) = {
-            let tabs = self.tabs.borrow();
-            (
-                tabs.items
-                    .iter()
-                    .skip(1)
-                    .map(Tab::title)
-                    .collect::<Vec<_>>(),
-                tabs.active,
-            )
-        };
-        send(self.tab_strip, TCM_DELETEALLITEMS, 0, 0);
-        for (i, label) in titles.iter().enumerate() {
-            let label = HSTRING::from(format!("{label}   ×"));
-            let item = TCITEMW {
-                mask: TCIF_TEXT,
-                pszText: PWSTR(label.as_ptr().cast_mut()),
-                ..Default::default()
-            };
-            send(
-                self.tab_strip,
-                TCM_INSERTITEMW,
-                i,
-                (&raw const item) as isize,
-            );
-        }
-        send(self.tab_strip, TCM_SETCURSEL, active.wrapping_sub(1), 0);
-        check(self.overview, active == 0);
+        self.sync_tab_strip();
     }
     fn save_tab(&self) {
         if self.pending_input.replace(false) {
@@ -275,49 +248,33 @@ impl Desktop {
             });
         }
     }
-    pub(super) fn tab_at(&self, point: POINT) -> Option<usize> {
-        let mut hit = TCHITTESTINFO {
-            pt: point,
-            ..Default::default()
+    pub(super) fn sync_browse_breadcrumbs(&self) {
+        let segments = {
+            let tabs = self.tabs.borrow();
+            if let Page::Browse(b) = &tabs.active().pane
+                && let Some(place) = b.location()
+            {
+                let mut list = vec![chrome::CrumbSegment {
+                    label: place.volume.name.clone(),
+                    command_id: CRUMB_FIRST,
+                }];
+                if let Some(d) = &b.directory {
+                    for (i, ancestor) in d.ancestors.iter().enumerate() {
+                        if ancestor.name.is_empty() || ancestor.name == "\\" {
+                            continue;
+                        }
+                        list.push(chrome::CrumbSegment {
+                            label: ancestor.name.clone(),
+                            command_id: CRUMB_FIRST + i + 1,
+                        });
+                    }
+                }
+                list
+            } else {
+                vec![]
+            }
         };
-        let index = send(self.tab_strip, TCM_HITTEST, 0, (&raw mut hit) as isize);
-        usize::try_from(index).ok().map(|index| index + 1)
-    }
-    pub(super) fn tab_close_at(&self, point: POINT) -> Option<usize> {
-        let index = self.tab_at(point)?;
-        let mut item = RECT::default();
-        let visible = send(
-            self.tab_strip,
-            TCM_GETITEMRECT,
-            index - 1,
-            (&raw mut item) as isize,
-        ) != 0;
-        // SAFETY: This DPI is queried for the current thread's live tab strip.
-        let dpi = unsafe { GetDpiForWindow(self.tab_strip) } as i32;
-        (visible && point.x >= item.right - 22 * dpi / 96).then_some(index)
-    }
-    pub(super) fn tab_context(&self) {
-        let mut point = POINT::default();
-        // SAFETY: Hit-testing uses the cursor and the current thread's native tab control.
-        unsafe {
-            let _ = GetCursorPos(&mut point);
-        }
-        let mut local = point;
-        // SAFETY: The point is writable and the tab-strip belongs to the current thread.
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.tab_strip, &mut local);
-        }
-        if let Some(index) = self.tab_at(local) {
-            self.activate(index);
-            self.context_menu(
-                &[
-                    (CLOSE_TAB, "关闭标签页"),
-                    (NEW_BROWSE, "新建浏览标签页"),
-                    (NEW_SEARCH, "新建搜索标签页"),
-                ],
-                Some(point),
-            );
-        }
+        self.sync_breadcrumbs(segments, "选择已登记分区…".into());
     }
     pub(super) fn new_browse(&self, location: Option<Location>) {
         self.open_browse(location, None);
@@ -487,7 +444,7 @@ impl Desktop {
         if self.changing.replace(true) {
             return;
         }
-        let (count, label, query, top, layout, status) = {
+        let (count, query, top, layout, status) = {
             let tabs = self.tabs.borrow();
             let tab = tabs.active();
             let (count, query) = match &tab.pane {
@@ -498,7 +455,6 @@ impl Desktop {
             };
             (
                 count,
-                tab.title(),
                 query,
                 tab.top,
                 tab.layout.clone(),
@@ -511,10 +467,11 @@ impl Desktop {
             self.apply_columns();
             self.set_view(layout);
             set_text(self.query, query.as_deref().unwrap_or(""));
+            self.update_query_cue();
             self.show_search_scope();
             self.rebuild_tree();
         }
-        set_text(self.path, &self.breadcrumb().unwrap_or(label));
+        self.sync_browse_breadcrumbs();
         if reset {
             self.layout();
         }
@@ -536,7 +493,7 @@ impl Desktop {
                 );
             }
         }
-        set_text(self.status, &status);
+        self.set_status_left(&status);
         self.changing.set(false);
         self.update_preview();
         self.update_menu();
@@ -548,24 +505,6 @@ impl Desktop {
             &choices.into_iter().map(|(s, _)| s).collect::<Vec<_>>(),
             current,
         );
-    }
-    fn breadcrumb(&self) -> Option<String> {
-        let tabs = self.tabs.borrow();
-        let Page::Browse(b) = &tabs.active().pane else {
-            return None;
-        };
-        let place = b.location()?;
-        let mut label = place.volume.name.clone();
-        if let Some(d) = &b.directory {
-            for ancestor in &d.ancestors {
-                if ancestor.name.is_empty() || ancestor.name == "\\" {
-                    continue;
-                }
-                label.push_str("  ›  ");
-                label.push_str(&ancestor.name);
-            }
-        }
-        Some(label)
     }
     pub(super) fn change_visibility(&self, cmd: usize) {
         let mut tabs = self.tabs.borrow_mut();
@@ -1037,6 +976,7 @@ impl Desktop {
                 LVN_BEGINDRAG => self.operate(DRAG),
                 NM_DBLCLK => self.operate(OPEN),
                 NM_RCLICK => self.files_context(),
+                NM_CUSTOMDRAW => return self.list_custom_draw(l),
                 _ => return None,
             }
         }
