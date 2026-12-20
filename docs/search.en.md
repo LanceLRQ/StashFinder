@@ -35,9 +35,11 @@ PCRE2 uses UTF/UCP with per-match limits of 100,000 match steps, depth 128, and 
 
 ## Types and scope
 
-Selected types combine with OR, then AND with other conditions. Settings → File categories can add, edit and remove extension categories. Leading dots and case are normalized; names must be unique, and extensions cannot contain paths or wildcards. Categories are stored in the current user's configuration without changing system associations.
+In the native workspace, open Filters → Select categories to combine types such as videos and pictures. Selected types combine with OR, then AND with other conditions. Settings → File categories can add, edit and remove extension categories. Leading dots and case are normalized; names must be unique, and extensions cannot contain paths or wildcards. Categories are stored in the current user's configuration without changing system associations.
 
-The Search menu lists built-in filters directly. Personal presets and custom file types are under Search → Custom filters. The search toolbar's Filter dialog also lets you edit filter conditions. Save file or folder kind, extensions, size and creation or modification dates as a preset, or maintain them from Search → Manage filter presets. Applying a preset in a browse tab filters the right-hand list and keeps the directory tree available. The app remembers that browse choice and uses it as the default for new searches. Each search tab can override or clear it. Closing Advanced search discards unapplied search conditions.
+Filters support files or folders, extensions, size, creation date and modification date. Enter sizes in bytes or use units such as `500 MB` and `1.5 GiB`. Common dates fills in today or the last 7, 30 or 90 days. Save as preset takes effect when you click Apply. Canceling or closing the dialog discards drafts. Edit saved presets under Search → Manage filter presets.
+
+Search → Apply filter preset affects only the active tab by default. Select the option to make it the default for new search and browse tabs. Browse filters affect the right-hand list and leave the directory tree available.
 
 In the active search tab, Ctrl+I toggles case sensitivity, Ctrl+B whole-word matching, Ctrl+U path matching, and Ctrl+R regular expressions. Whole-word matching and regular expressions share one match mode.
 
@@ -45,7 +47,9 @@ Press Ctrl+D or choose Bookmarks → Add current search to save its text, scope,
 
 Use Bookmarks → Manage bookmarks to rename or remove bookmarks. Save applies all changes, and Cancel keeps the original bookmarks.
 
-A search started from browsing can target its original partition or folder and descendants. Individual partitions, online-only and historical-record filters are also available. Folder scope uses indexed directory IDs; missing directories produce an error instead of a same-name fallback.
+A search started from a browse tab can target the original partition or folder and its descendants. Scope uses partition, filesystem and directory IDs. Missing directories produce an error. All-partition searches exclude historical registrations by default. Selecting a dated historical partition enables historical records and clears conflicting connection filters. Online only and Offline only are mutually exclusive. Offline only includes confirmed offline partitions.
+
+The Partition / Index status column identifies a last snapshot, partial index or index pending validation. Open the preview pane and select a result to see the physical disk model, capacity, identifier and index time. Search errors and retry controls remain visible in the results area when the status bar is hidden.
 
 ## Duplicate candidates
 
