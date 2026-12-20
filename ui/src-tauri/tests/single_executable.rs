@@ -8,6 +8,93 @@ use std::{
 
 struct Backend(Child);
 
+#[tokio::test]
+#[ignore = "opens maintenance result dialogs on an interactive Windows desktop"]
+async fn portable_maintenance_switches_only_after_exit_and_keeps_the_previous_index()
+-> anyhow::Result<()> {
+    use stashfinder_service::library::resolve;
+    use windows::{
+        Win32::{Foundation::WPARAM, UI::WindowsAndMessaging::*},
+        core::{PCWSTR, w},
+    };
+    let folder = tempfile::Builder::new().prefix("目录库 测试").tempdir()?;
+    let app = folder.path().join("StashFinder.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_stashfinder-desktop"), &app)?;
+    let layout = Layout::discover(&app)?.unwrap();
+    std::fs::create_dir_all(&layout.runtime)?;
+    let client = File::create_new(layout.runtime.join("clients.lock"))?;
+    client.lock_shared()?;
+    let mut backend = Backend(
+        Command::new(&app)
+            .args(["--portable-shared", &std::process::id().to_string()])
+            .creation_flags(0x08000000)
+            .spawn()?,
+    );
+    assert_eq!(ipc::status(&layout.pipe).await?.process_id, backend.0.id());
+    let launch = |action: &str, paths: &[&std::path::Path]| -> anyhow::Result<Backend> {
+        Ok(Backend(
+            Command::new(&app)
+                .args(["--library-worker", action])
+                .args(paths)
+                .creation_flags(0x08000000)
+                .spawn()?,
+        ))
+    };
+    let finish = |mut child: Backend| -> anyhow::Result<bool> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(exit) = child.0.try_wait()? {
+                return Ok(exit.success());
+            }
+            let mut after = None;
+            // SAFETY: Close only the test child's own result message box.
+            unsafe {
+                while let Ok(hwnd) = FindWindowExW(None, after, w!("#32770"), PCWSTR::null()) {
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid == child.0.id() && IsWindowVisible(hwnd).as_bool() {
+                        let mut title = [0; 64];
+                        let len = GetWindowTextW(hwnd, &mut title);
+                        let name = String::from_utf16_lossy(&title[..len as usize]);
+                        if matches!(name.as_str(), "StashFinder" | "StashFinder 目录库") {
+                            PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), Default::default())?;
+                        }
+                        break;
+                    }
+                    after = Some(hwnd);
+                }
+            }
+            assert!(Instant::now() < deadline, "maintenance did not exit");
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    };
+    let parent = folder.path();
+    assert!(finish(launch("--library-backup", &[parent])?)?);
+    let package = std::fs::read_dir(parent)?
+        .flatten()
+        .map(|e| e.path())
+        .find(|d| d.join("manifest.json").is_file())
+        .unwrap();
+    let migration = launch("--library-migrate", &[parent])?;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(resolve(&layout.index, false)?, layout.index);
+    drop(client);
+    assert!(finish(migration)?);
+    assert!(backend.0.wait()?.success());
+    let first = resolve(&layout.index, false)?;
+    assert_ne!(first, layout.index);
+    assert!(finish(launch("--library-restore", &[&package, parent])?)?);
+    let second = resolve(&layout.index, false)?;
+    assert_ne!(first, second);
+    std::fs::write(package.join("catalog.sqlite"), b"corrupt")?;
+    assert!(!finish(launch("--library-restore", &[&package, parent])?)?);
+    assert_eq!(resolve(&layout.index, false)?, second);
+    assert!(finish(launch("--library-rollback", &[])?)?);
+    assert_eq!(resolve(&layout.index, false)?, first);
+    assert!(second.join("catalog.sqlite").is_file());
+    Ok(())
+}
+
 impl Drop for Backend {
     fn drop(&mut self) {
         let _ = self.0.kill();

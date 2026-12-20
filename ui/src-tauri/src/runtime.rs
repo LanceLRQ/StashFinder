@@ -7,6 +7,7 @@ use stashfinder_windows::{
 };
 use std::{
     fs::File,
+    path::{Path, PathBuf},
     sync::{
         OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -23,6 +24,27 @@ static PORTABLE: OnceLock<Option<Layout>> = OnceLock::new();
 static INSTALLED: OnceLock<bool> = OnceLock::new();
 static WINDOWS_SERVICE: OnceLock<bool> = OnceLock::new();
 static BACKEND_DEFERRED: AtomicBool = AtomicBool::new(false);
+static PROFILE: OnceLock<(PathBuf, Option<String>)> = OnceLock::new();
+
+pub fn preferences_path(config: &Path) -> Result<PathBuf> {
+    match PROFILE.get() {
+        Some((root, seed)) => crate::preferences::initialize_profile(config, root, seed.as_deref()),
+        None => Ok(config.join("preferences.json")),
+    }
+}
+
+fn load_profile() -> Result<()> {
+    let reply = tauri::async_runtime::block_on(request(stashfinder_core::Action::LibraryInfo))
+        .context("无法读取当前目录库。如需恢复或回退，请使用 --library-restore 或 --library-rollback 启动")?;
+    let stashfinder_core::Response::LibraryInfo { path, preferences } = reply else {
+        anyhow::bail!("后台未返回目录库位置，请检查版本");
+    };
+    ensure!(
+        PROFILE.set((path, preferences)).is_ok(),
+        "目录库位置已初始化"
+    );
+    Ok(())
+}
 pub fn pipe() -> &'static str {
     PORTABLE
         .get()
@@ -141,6 +163,9 @@ pub fn start(config: &mut Config) -> Result<Option<Session>> {
     configure(config, layout.as_ref());
     ensure!(PORTABLE.set(layout.clone()).is_ok(), "运行模式已初始化");
     if layout.is_none() && (!installed || windows_service) {
+        if windows_service {
+            load_profile()?;
+        }
         return Ok(None);
     }
     ensure!(
@@ -150,7 +175,13 @@ pub fn start(config: &mut Config) -> Result<Option<Session>> {
     let lock = layout.as_ref().map(Layout::lock).transpose()?;
     let session = ManagedSession::start(&executable, layout.as_ref(), || {
         confirm_index_backend(ClientKind::Desktop)
-    })?;
+    })
+    .context(
+        "索引后台启动失败。如需恢复或回退，请使用 --library-restore 或 --library-rollback 启动",
+    )?;
+    if session.is_some() {
+        load_profile()?;
+    }
     Ok(Some(match session {
         Some(backend) => Session {
             _backend: Some(backend),

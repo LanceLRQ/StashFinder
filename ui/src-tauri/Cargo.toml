@@ -16,6 +16,7 @@ tauri = { version = "=2.12.5", features = ["tray-icon"] }
 stashfinder-core = { path = "../../crates/core" }
 stashfinder-windows = { path = "../../crates/windows" }
 stashfinder-service = { path = "../../crates/service" }
+stashfinder-store = { path = "../../crates/store" }
 stashfinder-native-search = { path = "../../crates/native-search" }
 serde.workspace = true
 serde_json.workspace = true

@@ -49,6 +49,66 @@ impl Drop for Apartment {
     }
 }
 
+pub fn with_progress<T>(message: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    use windows::Win32::UI::Shell::{
+        CLSID_ProgressDialog, IProgressDialog, PROGDLG_MARQUEEPROGRESS, PROGDLG_NOCANCEL,
+        PROGDLG_NOTIME,
+    };
+    let _apartment = Apartment::new()?;
+    // SAFETY: The desktop shell owns the progress window, and COM remains initialized throughout.
+    let progress: IProgressDialog = unsafe {
+        let dialog: IProgressDialog =
+            CoCreateInstance(&CLSID_ProgressDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetTitle(w!("StashFinder 目录库维护"))?;
+        dialog.SetLine(1, &windows::core::HSTRING::from(message), false, None)?;
+        dialog.StartProgressDialog(
+            None,
+            None,
+            PROGDLG_MARQUEEPROGRESS | PROGDLG_NOCANCEL | PROGDLG_NOTIME,
+            None,
+        )?;
+        dialog
+    };
+    let result = work();
+    // SAFETY: Stop the dialog on its creating thread before releasing its COM interface.
+    unsafe {
+        let _ = progress.StopProgressDialog();
+    }
+    result
+}
+
+pub fn choose_directory(owner: usize, title: &str) -> Result<Option<PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::Win32::{
+        Foundation::{ERROR_CANCELLED, HWND},
+        System::Com::CoTaskMemFree,
+        UI::Shell::{
+            FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
+            IFileOpenDialog, SIGDN_FILESYSPATH,
+        },
+    };
+    let _apartment = Apartment::new()?;
+    // SAFETY: The dialog lives inside the apartment and the returned string is copied before free.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetTitle(&windows::core::HSTRING::from(title))?;
+        dialog.SetOptions(
+            dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST,
+        )?;
+        if let Err(error) = dialog.Show((owner != 0).then_some(HWND(owner as _))) {
+            if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                return Ok(None);
+            }
+            return Err(error.into());
+        }
+        let raw = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = PathBuf::from(OsString::from_wide(raw.as_wide()));
+        CoTaskMemFree(Some(raw.0.cast()));
+        Ok(Some(path))
+    }
+}
+
 pub fn choose_csv_destination(owner: usize) -> Result<Option<PathBuf>> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     use windows::Win32::{

@@ -31,6 +31,43 @@ pub async fn installed_status() -> Result<stashfinder_core::Status> {
     Ok(status)
 }
 
+pub fn with_stopped_service<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = manager.open_service(
+        INSTALLED_SERVICE,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP,
+    )?;
+    match service.query_status()?.current_state {
+        ServiceState::Stopped => return operation(),
+        ServiceState::Running => {
+            service.stop().context("无法停止 StashFinder 后台服务")?;
+        }
+        _ => bail!("后台服务正在切换状态，请稍后再试"),
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while service.query_status()?.current_state != ServiceState::Stopped {
+        ensure!(
+            Instant::now() < deadline,
+            "等待后台服务停止超时，未切换目录库"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let result = operation();
+    let restart = ensure_running();
+    match result {
+        Ok(value) => {
+            restart.context("目录库已切换，但后台服务未能重启。可使用 --library-rollback 回退")?;
+            Ok(value)
+        }
+        Err(error) => {
+            if let Err(restart) = restart {
+                return Err(error.context(format!("原目录库保留，后台服务重启失败：{restart:#}")));
+            }
+            Err(error)
+        }
+    }
+}
+
 pub fn ensure_running() -> Result<u32> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .context("无法访问 Windows 服务管理器")?;

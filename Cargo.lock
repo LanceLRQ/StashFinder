@@ -3050,6 +3050,7 @@ dependencies = [
  "stashfinder-core",
  "stashfinder-native-search",
  "stashfinder-service",
+ "stashfinder-store",
  "stashfinder-windows",
  "tauri",
  "tauri-build",

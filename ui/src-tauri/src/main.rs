@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 mod file_operations;
+mod library_transfer;
 use serde::Serialize;
 use stashfinder_windows::shell;
 use std::{collections::HashSet, path::PathBuf, sync::Mutex};
@@ -17,11 +18,8 @@ const WORKSPACE_MUTEX_SUFFIX: &str = ".Workspace";
 
 #[tauri::command]
 fn preferences_get(app: AppHandle) -> Result<preferences::Preferences, String> {
-    let path = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| e.to_string())?
-        .join("preferences.json");
+    let config = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let path = runtime::preferences_path(&config).map_err(|e| format!("{e:#}"))?;
     preferences::read(&path).map_err(|e| format!("{e:#}"))
 }
 
@@ -30,11 +28,8 @@ fn preferences_set(
     app: AppHandle,
     preferences: preferences::Preferences,
 ) -> Result<preferences::Preferences, String> {
-    let path = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| e.to_string())?
-        .join("preferences.json");
+    let config = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let path = runtime::preferences_path(&config).map_err(|e| format!("{e:#}"))?;
     preferences::write(&path, &preferences).map_err(|e| format!("{e:#}"))?;
     preferences::read(&path).map_err(|e| format!("{e:#}"))
 }
@@ -361,6 +356,11 @@ fn main() {
         None => native::run(),
         Some("--native-ui") if args.len() == 1 => native::run(),
         Some("--web-ui") if args.len() == 1 => run(),
+        Some(
+            flag @ ("--library-restore" | "--library-rollback" | "--library-backup"
+            | "--library-migrate"),
+        ) if args.len() == 1 => library_transfer::launch(Default::default(), flag).map(drop),
+        Some("--library-worker") => library_transfer::worker(&args[1..]),
         Some("--quick-search" | "--browse" | "--tasks") => std::env::current_exe()
             .map_err(anyhow::Error::from)
             .and_then(|program| stashfinder_native_search::run(&program, &args)),

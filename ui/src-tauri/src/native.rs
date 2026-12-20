@@ -77,6 +77,11 @@ const REFRESH_DEVICES: usize = 227;
 const PARTITION_ACTIONS: usize = 228;
 const TASK_ACTIONS: usize = 229;
 const GROUP_ASSETS: usize = 237;
+const LIBRARY_LOCATION: usize = 680;
+const LIBRARY_BACKUP: usize = 681;
+const LIBRARY_RESTORE: usize = 682;
+const LIBRARY_MIGRATE: usize = 683;
+const LIBRARY_ROLLBACK: usize = 684;
 
 type Callback = Box<dyn FnOnce(&Desktop) + Send>;
 
@@ -389,7 +394,7 @@ impl Desktop {
         local_path: PathBuf,
         layout_prefs: LayoutPrefs,
     ) -> Result<Self> {
-        let config_path = config.join("preferences.json");
+        let config_path = runtime::preferences_path(&config)?;
         let prefs = preferences::read(&config_path);
         let preference_error = prefs.as_ref().err().map(|e| format!("设置读取失败：{e:#}"));
         let preferences = prefs.unwrap_or_default();
@@ -473,6 +478,16 @@ impl Desktop {
                         (files::BOOKMARK, "添加当前搜索…\tCtrl+D"),
                         (files::BOOKMARKS, "管理书签…"),
                         (files::OPEN_BOOKMARK, "打开书签…"),
+                    ],
+                ),
+                (
+                    "目录库(&L)",
+                    &[
+                        (LIBRARY_LOCATION, "当前位置…"),
+                        (LIBRARY_BACKUP, "备份目录库…"),
+                        (LIBRARY_RESTORE, "从备份恢复…"),
+                        (LIBRARY_MIGRATE, "迁移目录库…"),
+                        (LIBRARY_ROLLBACK, "回退到上次位置…"),
                     ],
                 ),
                 (
@@ -1062,6 +1077,37 @@ impl Desktop {
             }
             TASKS => self.open_tab(Page::Tasks),
             SETTINGS => self.settings(),
+            LIBRARY_LOCATION => {
+                self.spawn(
+                    runtime::request(Action::LibraryInfo),
+                    |app, result| match result {
+                        Ok(Response::LibraryInfo { path, .. }) => info(
+                            app.hwnd,
+                            "当前目录库",
+                            &crate::library_transfer::display_path(&path),
+                        ),
+                        Err(error) => info(app.hwnd, "无法读取目录库位置", &format!("{error:#}")),
+                        _ => app.status("后台未返回目录库位置"),
+                    },
+                )
+            }
+            command @ (LIBRARY_BACKUP | LIBRARY_RESTORE | LIBRARY_MIGRATE | LIBRARY_ROLLBACK) => {
+                if command != LIBRARY_BACKUP && self.guard_close() {
+                    return;
+                }
+                let flag = match command {
+                    LIBRARY_BACKUP => "--library-backup",
+                    LIBRARY_RESTORE => "--library-restore",
+                    LIBRARY_MIGRATE => "--library-migrate",
+                    _ => "--library-rollback",
+                };
+                match crate::library_transfer::launch(self.hwnd, flag) {
+                    Ok(true) if command == LIBRARY_BACKUP => self.status("已启动目录库备份"),
+                    Ok(true) => self.close(true),
+                    Ok(false) => (),
+                    Err(error) => info(self.hwnd, "目录库维护", &format!("{error:#}")),
+                }
+            }
             HELP => self.help(),
             ABOUT => self.about(),
             SHORTCUTS => self.shortcuts(),

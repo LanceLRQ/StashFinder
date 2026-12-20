@@ -1,7 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use stashfinder_core::search::{FileFilter, Query, QueryOptions, normalize_extensions};
-use std::{io::Write, path::Path};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,6 +88,23 @@ impl Default for Preferences {
 }
 fn default_true() -> bool {
     true
+}
+
+pub fn profile_path(config: &Path, root: &Path) -> PathBuf {
+    match stashfinder_service::library::profile_id(root) {
+        Some(id) => config.join(format!("preferences-{id}.json")),
+        None => config.join("preferences.json"),
+    }
+}
+
+pub fn initialize_profile(config: &Path, root: &Path, seed: Option<&str>) -> Result<PathBuf> {
+    let path = profile_path(config, root);
+    if let Some(seed) = seed
+        && !path.try_exists()?
+    {
+        write(&path, &serde_json::from_str(seed)?)?;
+    }
+    Ok(path)
 }
 
 pub fn read(path: &Path) -> Result<Preferences> {
