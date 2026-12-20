@@ -57,6 +57,8 @@ pub struct Preferences {
     pub default_view: FileView,
     #[serde(default)]
     pub default_preview: bool,
+    #[serde(default)]
+    pub restore_tabs: bool,
     #[serde(default = "default_true")]
     pub show_status_bar: bool,
     #[serde(default = "default_true")]
@@ -76,6 +78,7 @@ impl Default for Preferences {
             search_include_history: false,
             default_view: FileView::Details,
             default_preview: false,
+            restore_tabs: false,
             show_status_bar: true,
             native_context_menu: true,
             theme: ThemeMode::System,

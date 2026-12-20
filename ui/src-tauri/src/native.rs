@@ -83,6 +83,7 @@ const LIBRARY_RESTORE: usize = 682;
 const LIBRARY_MIGRATE: usize = 683;
 const LIBRARY_ROLLBACK: usize = 684;
 const RETRY_PAGE: usize = 686;
+const RESET_PANES: usize = 688;
 
 type Callback = Box<dyn FnOnce(&Desktop) + Send>;
 
@@ -271,6 +272,7 @@ pub(super) fn run() -> Result<()> {
             },
         );
         window.refresh_assets(false);
+        window.restore_browsers();
         SetTimer(Some(hwnd), TICK, 250, None);
         let mut msg = MSG::default();
         loop {
@@ -454,6 +456,7 @@ impl Desktop {
                         (files::MEDIUM, "缩略图（中图标）\tCtrl+Shift+3"),
                         (files::LARGE, "缩略图（大图标）\tCtrl+Shift+2"),
                         (files::COLUMNS, "详情列…"),
+                        (RESET_PANES, "恢复默认分栏和列布局"),
                         (files::SORT, "排序…"),
                         (BACK, "后退\tAlt+←"),
                         (FORWARD, "前进\tAlt+→"),
@@ -1104,6 +1107,11 @@ impl Desktop {
             }
             TASKS => self.open_tab(Page::Tasks),
             SETTINGS => self.settings(),
+            RESET_PANES => {
+                if let Err(error) = self.reset_panes() {
+                    info(self.hwnd, "无法保存默认布局", &format!("{error:#}"));
+                }
+            }
             LIBRARY_LOCATION => {
                 self.spawn(
                     runtime::request(Action::LibraryInfo),
@@ -1714,6 +1722,7 @@ impl Desktop {
             self.tabs.borrow().active().pane,
             Page::Search(_) | Page::Browse(_)
         );
+        self.restore_browsers();
         if retry {
             self.refresh_current();
         }
@@ -1776,6 +1785,18 @@ impl Desktop {
         if self.tray && !force {
             show(self.hwnd, false);
         } else {
+            if !runtime::deferred() {
+                let path = self.config_path.borrow().with_extension("tabs.json");
+                let top = send(self.list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+                self.tabs.borrow_mut().active_mut().top = top;
+                let saved = self
+                    .tabs
+                    .borrow()
+                    .save_workspace(&path, self.preferences.borrow().restore_tabs);
+                if let Err(error) = saved {
+                    info(self.hwnd, "无法保存浏览标签", &format!("{error:#}"));
+                }
+            }
             // SAFETY: The root window is owned by this thread.
             let _ = unsafe { DestroyWindow(self.hwnd) };
         }

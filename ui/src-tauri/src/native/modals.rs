@@ -25,6 +25,7 @@ const S_GEN_VIEW: usize = 106;
 const S_GEN_NATIVE_MENU: usize = 108;
 const S_GEN_RESET: usize = 107;
 const S_GEN_THEME: usize = 109;
+const S_GEN_RESTORE: usize = 99;
 const THEMES: [(ThemeMode, &str); 3] = [
     (ThemeMode::System, "跟随系统"),
     (ThemeMode::Light, "浅色"),
@@ -794,6 +795,7 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
         p0.push(add_chk(S_GEN_ONLINE_ONLY, "新搜索默认仅显示在线分区")?);
         p0.push(add_chk(S_GEN_HISTORY, "新搜索默认包含历史记录")?);
         p0.push(add_chk(S_GEN_STATUS, "显示底部状态栏")?);
+        p0.push(add_chk(S_GEN_RESTORE, "启动时恢复上次的浏览标签和位置")?);
         p0.push(add_chk(
             S_GEN_NATIVE_MENU,
             "在线文件直接弹出 Windows 原生右键菜单",
@@ -1391,6 +1393,7 @@ fn load_general_controls(hwnd: HWND, dlg: &mut SettingsDialog<'_>) {
             (S_GEN_ONLINE_ONLY, dlg.draft_prefs.search_online_only),
             (S_GEN_HISTORY, dlg.draft_prefs.search_include_history),
             (S_GEN_STATUS, dlg.draft_prefs.show_status_bar),
+            (S_GEN_RESTORE, dlg.draft_prefs.restore_tabs),
             (S_GEN_NATIVE_MENU, dlg.draft_prefs.native_context_menu),
             (S_GEN_PREVIEW, dlg.draft_prefs.default_preview),
         ] {
@@ -1584,6 +1587,9 @@ fn sync_settings_from_controls(hwnd: HWND, dlg: &mut SettingsDialog<'_>) {
         if let Ok(h) = GetDlgItem(Some(hwnd), S_GEN_STATUS as i32) {
             dlg.draft_prefs.show_status_bar = checked(h);
         }
+        if let Ok(h) = GetDlgItem(Some(hwnd), S_GEN_RESTORE as i32) {
+            dlg.draft_prefs.restore_tabs = checked(h);
+        }
         if let Ok(h) = GetDlgItem(Some(hwnd), S_GEN_NATIVE_MENU as i32) {
             dlg.draft_prefs.native_context_menu = checked(h);
         }
@@ -1714,6 +1720,18 @@ fn commit_settings_draft(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> bool {
             .and_then(|_| preferences::read(&dlg.app.config_path.borrow()))
         {
             Ok(saved) => {
+                if dlg.original_prefs.restore_tabs && !saved.restore_tabs {
+                    let tabs = dlg.app.config_path.borrow().with_extension("tabs.json");
+                    if let Err(error) = std::fs::remove_file(tabs)
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        info(
+                            hwnd,
+                            "已关闭恢复功能，但未能清除浏览位置",
+                            &error.to_string(),
+                        );
+                    }
+                }
                 *dlg.app.preferences.borrow_mut() = saved.clone();
                 dlg.original_prefs = saved.clone();
                 dlg.draft_prefs = saved;

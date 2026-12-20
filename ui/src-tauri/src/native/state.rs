@@ -12,7 +12,7 @@ pub(super) type TabId = u64;
 pub(super) type Rows<T> = BTreeMap<usize, T>;
 pub(super) type TreeKey = (String, Option<Vec<u8>>);
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Volume {
     pub id: String,
     pub filesystem: String,
@@ -29,7 +29,7 @@ impl From<&Asset> for Volume {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Location {
     pub volume: Volume,
     pub parent: Option<Vec<u8>>,
@@ -246,7 +246,62 @@ pub(super) struct Tabs {
     pub active: usize,
     next_id: TabId,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedBrowser {
+    location: Option<Location>,
+    top: usize,
+    active: bool,
+}
 impl Tabs {
+    pub fn save_workspace(&self, path: &std::path::Path, enabled: bool) -> anyhow::Result<()> {
+        if !enabled {
+            return Ok(());
+        }
+        let pages: Vec<_> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tab)| {
+                let Page::Browse(b) = &tab.pane else {
+                    return None;
+                };
+                Some(SavedBrowser {
+                    location: b.location().cloned(),
+                    top: tab.top,
+                    active: self.active == index,
+                })
+            })
+            .collect();
+        let folder = path.parent().expect("workspace directory");
+        std::fs::create_dir_all(folder)?;
+        let mut file = tempfile::NamedTempFile::new_in(folder)?;
+        serde_json::to_writer(&mut file, &pages)?;
+        file.persist(path)?;
+        Ok(())
+    }
+    pub fn restore_workspace(
+        &mut self,
+        path: &std::path::Path,
+        prefs: &Preferences,
+        filter: Option<FileFilter>,
+    ) -> anyhow::Result<()> {
+        if !prefs.restore_tabs || !path.try_exists()? {
+            return Ok(());
+        }
+        let pages: Vec<SavedBrowser> = serde_json::from_reader(std::fs::File::open(path)?)?;
+        let initial = self.items.len() == 1;
+        let mut active = self.active;
+        for page in pages {
+            let browser = Browse::at(page.location, filter.clone());
+            self.add(Page::Browse(Box::new(browser)), prefs);
+            self.active_mut().top = page.top;
+            if initial && page.active {
+                active = self.active;
+            }
+        }
+        self.active = active;
+        Ok(())
+    }
     pub fn new(prefs: &Preferences) -> Self {
         Self {
             items: vec![Self::tab(0, 0, Page::Overview, prefs)],
@@ -316,6 +371,56 @@ impl Tabs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_is_opt_in_and_restores_only_browser_locations() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("preferences.tabs.json");
+        let mut prefs = Preferences::default();
+        assert!(!prefs.restore_tabs);
+        let mut tabs = Tabs::new(&prefs);
+        let place = Location {
+            volume: Volume {
+                id: "disk".into(),
+                filesystem: "fs".into(),
+                name: "Disk".into(),
+            },
+            parent: Some(vec![1, 2]),
+        };
+        tabs.add(
+            Page::Search(Box::new(Search::new("private search".into(), &prefs))),
+            &prefs,
+        );
+        tabs.add(
+            Page::Browse(Box::new(Browse::at(Some(place), None))),
+            &prefs,
+        );
+        tabs.active_mut().top = 18;
+        tabs.save_workspace(&path, prefs.restore_tabs)?;
+        assert!(!path.exists());
+        prefs.restore_tabs = true;
+        tabs.save_workspace(&path, prefs.restore_tabs)?;
+        assert!(!std::fs::read_to_string(&path)?.contains("private search"));
+        let mut restored = Tabs::new(&prefs);
+        restored.restore_workspace(&path, &prefs, None)?;
+        assert_eq!(restored.items.len(), 2);
+        assert_eq!(restored.active().top, 18);
+        let Page::Browse(b) = &restored.active().pane else {
+            panic!("missing browser")
+        };
+        assert_eq!(b.location().unwrap().volume.filesystem, "fs");
+        assert_eq!(b.location().unwrap().parent, Some(vec![1, 2]));
+        tabs.save_workspace(&path, false)?;
+        assert!(
+            path.exists(),
+            "default settings must not delete a saved workspace"
+        );
+        prefs.restore_tabs = false;
+        let mut disabled = Tabs::new(&prefs);
+        disabled.restore_workspace(&path, &prefs, None)?;
+        assert_eq!(disabled.items.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn failed_history_navigation_keeps_the_current_folder_and_forward_history() {

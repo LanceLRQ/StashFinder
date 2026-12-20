@@ -172,6 +172,60 @@ impl Desktop {
     pub(super) fn rebuild_tabs(&self) {
         self.sync_tab_strip();
     }
+    pub(super) fn restore_browsers(&self) {
+        if runtime::deferred() || !self.preferences.borrow().restore_tabs {
+            return;
+        }
+        let path = self.config_path.borrow().with_extension("tabs.json");
+        let result = self.tabs.borrow_mut().restore_workspace(
+            &path,
+            &self.preferences.borrow(),
+            self.default_filter(),
+        );
+        if let Err(error) = result {
+            info(self.hwnd, "无法恢复浏览标签", &format!("{error:#}"));
+            return;
+        }
+        self.rebuild_tabs();
+        self.present(true);
+        self.load_saved_browser();
+    }
+    fn load_saved_browser(&self) {
+        let mut tabs = self.tabs.borrow_mut();
+        let tab = tabs.active_mut();
+        let Page::Browse(b) = &tab.pane else { return };
+        if b.directory.is_some() || tab.pending || !tab.status.is_empty() {
+            return;
+        }
+        let Some(request) = directory_request(b, false) else {
+            drop(tabs);
+            self.start_directory();
+            return;
+        };
+        tab.pending = true;
+        tab.epoch += 1;
+        tab.status = "正在恢复浏览位置…".into();
+        let (id, epoch) = (tab.id, tab.epoch);
+        drop(tabs);
+        self.fetch_directory(id, epoch, request, 0..96);
+    }
+    pub(super) fn reset_panes(&self) -> Result<()> {
+        {
+            let mut layout = self.layout_prefs.borrow_mut();
+            layout.tree_width = theme::DEFAULT_TREE_WIDTH;
+            layout.preview_width = theme::DEFAULT_PREVIEW_WIDTH;
+            layout.save()?;
+        }
+        {
+            let mut columns = self.columns.borrow_mut();
+            columns.browse = ColumnSet::new(false);
+            columns.search = ColumnSet::new(true);
+            columns.save()?;
+        }
+        self.save_tab();
+        self.present(true);
+        Ok(())
+    }
     fn save_tab(&self) {
         if self.pending_input.replace(false) {
             self.files_submit(false);
@@ -194,6 +248,7 @@ impl Desktop {
         self.tabs.borrow_mut().active = i;
         self.rebuild_tabs();
         self.present(true);
+        self.load_saved_browser();
         if matches!(self.tabs.borrow().active().pane, Page::Search(_)) {
             focus(self.query);
         } else {
@@ -220,6 +275,7 @@ impl Desktop {
             }
             self.rebuild_tabs();
             self.present(true);
+            self.load_saved_browser();
         }
     }
     pub(super) fn cancel_snapshot(&self, id: u64) {

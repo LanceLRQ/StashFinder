@@ -12,6 +12,7 @@ export type Preferences = {
   search_include_history?: boolean;
   default_view?: FileView;
   default_preview?: boolean;
+  restore_tabs?: boolean;
   show_status_bar?: boolean;
   native_context_menu?: boolean;
   theme?: "system" | "light" | "dark";

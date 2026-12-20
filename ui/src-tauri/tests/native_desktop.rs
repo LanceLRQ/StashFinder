@@ -207,11 +207,17 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         let categories = GetDlgItem(Some(dialog), 10).unwrap();
         assert_eq!(SendMessageW(categories, LB_GETCOUNT, None, None).0, 7);
         let theme = GetDlgItem(Some(dialog), 109).expect("theme preference");
+        let restore = GetDlgItem(Some(dialog), 99).expect("restore browse tabs preference");
+        assert!(IsWindowVisible(restore).as_bool());
+        assert_eq!(SendMessageW(restore, BM_GETCHECK, None, None).0, 0);
+        SendMessageW(restore, BM_CLICK, None, None);
+        assert_eq!(SendMessageW(restore, BM_GETCHECK, None, None).0, 1);
         let reset = GetDlgItem(Some(dialog), 107).expect("restore general defaults");
         assert_eq!(SendMessageW(theme, CB_GETCOUNT, None, None).0, 3);
         assert!(rect(theme).bottom < rect(reset).top);
         SendMessageW(theme, CB_SETCURSEL, Some(WPARAM(2)), None);
         SendMessageW(reset, BM_CLICK, None, None);
+        assert_eq!(SendMessageW(restore, BM_GETCHECK, None, None).0, 0);
         assert_eq!(SendMessageW(theme, CB_GETCURSEL, None, None).0, 0);
         SendMessageW(categories, LB_SETCURSEL, Some(WPARAM(1)), None);
         SendMessageW(
