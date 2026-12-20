@@ -22,6 +22,7 @@ import {
   noFilter,
   noPresets,
   selectFilter,
+  toggleConnection,
   filterPresetEntries,
   type Category,
   type FilterPreset,
@@ -205,9 +206,11 @@ export default function Search({
     options.mode !== "contains" ||
     !!options.duplicate.length ||
     options.online_only ||
+    options.offline_only ||
     options.include_history;
   const filterSummary = [
     options.online_only && "仅在线",
+    options.offline_only && "仅离线",
     options.include_history && "含历史",
     namesOnly !== !includePath && (namesOnly ? "仅文件名" : "含路径"),
     options.case_sensitive && "区分大小写",
@@ -946,7 +949,12 @@ export default function Search({
         {
           label: "仅在线",
           checked: options.online_only,
-          run: () => setOptions((o) => ({ ...o, online_only: !o.online_only })),
+          run: () => setOptions((o) => toggleConnection(o, "online_only")),
+        },
+        {
+          label: "仅离线",
+          checked: !!options.offline_only,
+          run: () => setOptions((o) => toggleConnection(o, "offline_only")),
         },
         {
           label: "包含历史记录",

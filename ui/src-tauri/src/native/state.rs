@@ -105,8 +105,40 @@ pub(super) struct Search {
     pub rows: Rows<SearchHit>,
     pub total: usize,
     pub groups: usize,
+    pub incomplete: bool,
 }
 impl Search {
+    pub fn select_scope(
+        &mut self,
+        location: Option<&Location>,
+        snapshot: &stashfinder_core::assets::Snapshot,
+    ) {
+        let request = &mut self.request;
+        request.partitions.clear();
+        request.filesystem_id = None;
+        request.options.scope = None;
+        let Some(location) = location else { return };
+        let volume = &location.volume;
+        request.partitions.push(volume.id.clone());
+        request.filesystem_id = Some(volume.filesystem.clone());
+        request.options.scope =
+            location
+                .parent
+                .clone()
+                .map(|entry| stashfinder_core::search::Scope {
+                    partition_id: volume.id.clone(),
+                    entry,
+                    recursive: true,
+                });
+        if let Some(asset) = snapshot.assets.iter().find(|a| {
+            a.registration.partition_id == volume.id
+                && a.registration.filesystem_id == volume.filesystem
+        }) {
+            request.options.include_history |= asset.registration.state == "historical";
+            request.options.online_only &= asset.connection == "online";
+            request.options.offline_only &= asset.connection == "offline";
+        }
+    }
     pub fn new(text: String, prefs: &Preferences) -> Self {
         Self {
             request: SearchRequest {
@@ -127,6 +159,7 @@ impl Search {
             rows: Rows::new(),
             total: 0,
             groups: 0,
+            incomplete: false,
         }
     }
 }

@@ -97,6 +97,8 @@ pub struct QueryOptions {
     pub created: Range,
     pub modified: Range,
     pub online_only: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub offline_only: bool,
     pub include_history: bool,
     pub scope: Option<Scope>,
     pub duplicate: Vec<DuplicateField>,
@@ -714,12 +716,12 @@ impl Parser<'_> {
         Ok(Expr::Term(term))
     }
 }
-fn quantity(s: &str) -> Result<u64> {
+pub fn quantity(s: &str) -> Result<u64> {
     let pos = s
         .find(|c: char| !c.is_ascii_digit() && c != '.')
         .unwrap_or(s.len());
     let (n, u) = s.split_at(pos);
-    let k = match u.to_ascii_lowercase().as_str() {
+    let k = match u.trim_start().to_ascii_lowercase().as_str() {
         "" | "b" => 1,
         "kb" => 1000,
         "mb" => 1000000,

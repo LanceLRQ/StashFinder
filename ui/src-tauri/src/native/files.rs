@@ -6,7 +6,7 @@ use stashfinder_core::{
     SEARCH_CATALOG_LOADING,
     browse::{DirectoryPage, DirectoryRequest, DirectorySortField},
     index::{SearchHit, SearchPage, SearchRequest},
-    search::{Scope, SortField},
+    search::SortField,
 };
 use std::{ops::Range, path::Path};
 
@@ -48,6 +48,7 @@ pub(super) const CANCEL_EXPORT: usize = 274;
 pub(super) const ONLINE: usize = 275;
 pub(super) const HISTORY: usize = 276;
 pub(super) const QUICK_FILTER: usize = 277;
+pub(super) const OFFLINE: usize = 685;
 const CRUMB_FIRST: usize = 500;
 
 pub(super) const EDIT_MENU: &[(usize, &str)] = &[
@@ -290,15 +291,7 @@ impl Desktop {
     pub(super) fn new_search(&self, text: String, location: Option<Location>) {
         let mut search = Search::new(text, &self.preferences.borrow());
         search.originating = location.clone();
-        if let Some(location) = location {
-            search.request.partitions = vec![location.volume.id.clone()];
-            search.request.filesystem_id = Some(location.volume.filesystem);
-            search.request.options.scope = location.parent.map(|entry| Scope {
-                partition_id: location.volume.id,
-                entry,
-                recursive: true,
-            });
-        }
+        search.select_scope(location.as_ref(), &self.snapshot.borrow());
         if let Some(filter) = self.default_filter() {
             apply_file_filter(&mut search.request, filter);
         }
@@ -340,19 +333,7 @@ impl Desktop {
         let Page::Search(s) = &mut tabs.active_mut().pane else {
             return;
         };
-        if selection == 0 {
-            s.request.partitions.clear();
-            s.request.filesystem_id = None;
-            s.request.options.scope = None;
-        } else if let Some(location) = scope {
-            s.request.partitions = vec![location.volume.id.clone()];
-            s.request.filesystem_id = Some(location.volume.filesystem.clone());
-            s.request.options.scope = location.parent.as_ref().map(|entry| Scope {
-                partition_id: location.volume.id.clone(),
-                entry: entry.clone(),
-                recursive: true,
-            });
-        }
+        s.select_scope(scope.as_ref(), &self.snapshot.borrow());
         drop(tabs);
         self.start_search();
     }
@@ -386,7 +367,7 @@ impl Desktop {
         }
         choices.extend(self.snapshot.borrow().assets.iter().map(|a| {
             (
-                a.registration.name.clone(),
+                library::scope_label(a),
                 Some(Location {
                     volume: Volume::from(a),
                     parent: None,
@@ -561,6 +542,7 @@ impl Desktop {
         self.update_menu();
     }
     pub(super) fn show_search_scope(&self) {
+        send(self.scope, CB_SETDROPPEDWIDTH, 440, 0);
         let (choices, current) = self.search_scopes();
         combo_fill(
             self.scope,
@@ -617,7 +599,14 @@ impl Desktop {
                 }
             }),
             MATCH_PATH => self.search_mutate(|r| r.names_only = !r.names_only),
-            ONLINE => self.search_mutate(|r| r.options.online_only = !r.options.online_only),
+            ONLINE => self.search_mutate(|r| {
+                r.options.online_only = !r.options.online_only;
+                r.options.offline_only = false;
+            }),
+            OFFLINE => self.search_mutate(|r| {
+                r.options.offline_only = !r.options.offline_only;
+                r.options.online_only = false;
+            }),
             HISTORY => {
                 self.search_mutate(|r| r.options.include_history = !r.options.include_history)
             }
@@ -1371,6 +1360,7 @@ impl Desktop {
                 match result {
                     Ok((snapshot, meta, offset, rows, new_selection)) => {
                         let next_status = search_summary(&meta);
+                        s.incomplete = !meta.unavailable.is_empty();
                         let same_visible = s.total == meta.total
                             && s.groups == meta.groups
                             && tab.status == next_status
@@ -1414,6 +1404,7 @@ impl Desktop {
                         );
                     }
                     Err(error) => {
+                        s.incomplete = true;
                         tab.status = format!("刷新搜索失败：{error:#}（保留上次结果，F5 重试）");
                     }
                 }
@@ -1439,6 +1430,7 @@ impl Desktop {
                 Ok((meta, rows)) => {
                     search.total = meta.total;
                     search.groups = meta.groups;
+                    search.incomplete = !meta.unavailable.is_empty();
                     add_rows(&mut search.rows, range.start, rows);
                     tab.status = search_summary(&meta);
                 }

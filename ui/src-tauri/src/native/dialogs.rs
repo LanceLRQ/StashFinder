@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::Context;
 use stashfinder_core::search::{
-    DuplicateField, FileFilter, MatchMode, QueryOptions, Scope, SortField, normalize_extensions,
+    DuplicateField, FileFilter, MatchMode, QueryOptions, SortField, normalize_extensions,
 };
 
 pub(super) const MATCHES: &[(MatchMode, &str)] = &[
@@ -138,6 +138,32 @@ pub(super) fn entries(prefs: &Preferences) -> Vec<(Option<String>, String, FileF
     }));
     values
 }
+pub(super) fn combine_categories<'a>(
+    rules: impl IntoIterator<Item = &'a FileFilter>,
+) -> FileFilter {
+    let mut result = FileFilter::default();
+    for rule in rules {
+        result.include_folders |= rule.kind.as_deref() == Some("folder");
+        result.extensions.extend_from_slice(&rule.extensions);
+        result
+            .video_extensions
+            .extend_from_slice(&rule.video_extensions);
+    }
+    if result.include_folders && result.extensions.is_empty() && result.video_extensions.is_empty()
+    {
+        result.kind = Some("folder".into());
+        result.include_folders = false;
+    }
+    result
+}
+pub(super) fn size_input(input: String) -> Result<Option<String>> {
+    let Some(input) = optional(input) else {
+        return Ok(None);
+    };
+    let bytes = stashfinder_core::search::quantity(&input)
+        .context("大小请输入字节数或带单位的数值，如 500 MB、1.5 GiB")?;
+    Ok(Some(bytes.to_string()))
+}
 pub(super) fn extensions(input: &str) -> Result<Vec<String>> {
     normalize_extensions(
         &input
@@ -239,11 +265,23 @@ impl Desktop {
     pub(super) fn quick_filter(&self) {
         let all = entries(&self.preferences.borrow());
         let names = all.iter().map(|(_, name, _)| name.clone()).collect();
-        let Some(mut fields) = self.ask("应用筛选预设", &[Field::Choice("筛选预设", names, 0)])
-        else {
+        let Some(mut fields) = self.ask(
+            "应用筛选预设",
+            &[
+                Field::Choice("筛选预设", names, 0),
+                Field::Check("同时设为新搜索和浏览页的默认筛选", false),
+            ],
+        ) else {
             return;
         };
-        let rule = all[fields.choice()].2.clone();
+        let (id, _, rule) = all[fields.choice()].clone();
+        if fields.check() {
+            let mut prefs = self.preferences.borrow().clone();
+            prefs.browse_filter = id;
+            if !self.save_preferences(prefs) {
+                return;
+            }
+        }
         let mut tabs = self.tabs.borrow_mut();
         match &mut tabs.active_mut().pane {
             Page::Browse(b) => b.filter = (rule != FileFilter::default()).then_some(rule),
@@ -270,14 +308,16 @@ impl Desktop {
             query.as_ref().map(|r| (r.names_only, r.options.as_ref())),
             true,
         );
-        if let Some(preset) = saved_preset {
-            let mut prefs = self.preferences.borrow().clone();
-            prefs.filter_presets.push(preset);
-            self.save_preferences(prefs);
-        }
         let Some((result, changes)) = applied else {
             return;
         };
+        if let Some(preset) = saved_preset {
+            let mut prefs = self.preferences.borrow().clone();
+            prefs.filter_presets.push(preset);
+            if !self.save_preferences(prefs) {
+                return;
+            }
+        }
         if let Some((names, options)) = changes
             && let Some(query) = query.as_mut()
         {
@@ -373,17 +413,12 @@ impl Desktop {
                 return;
             };
             search.from_bookmark = true;
-            search.originating = Some(Location {
+            let location = Location {
                 volume,
-                parent: scope.entry.clone(),
-            });
-            search.request.partitions = vec![scope.partition_id.clone()];
-            search.request.filesystem_id = Some(scope.filesystem_id);
-            search.request.options.scope = scope.entry.map(|entry| Scope {
-                partition_id: scope.partition_id,
-                entry,
-                recursive: true,
-            });
+                parent: scope.entry,
+            };
+            search.select_scope(Some(&location), &self.snapshot.borrow());
+            search.originating = Some(location);
         }
         self.open_tab(Page::Search(Box::new(search)));
         focus(self.query);
@@ -576,6 +611,7 @@ impl Desktop {
                             s.request.options.case_sensitive,
                             s.request.options.mode,
                             s.request.options.online_only,
+                            s.request.options.offline_only,
                             s.request.options.include_history,
                         )),
                     ),
@@ -620,6 +656,7 @@ impl Desktop {
                 (files::MATCH_WORD, search),
                 (files::EXPORT, search),
                 (files::ONLINE, search),
+                (files::OFFLINE, search),
                 (files::HISTORY, search),
                 (files::QUICK_FILTER, file),
                 (files::CANCEL_EXPORT, self.exporting.active()),
@@ -666,11 +703,15 @@ impl Desktop {
                 (files::MATCH_CASE, options.is_some_and(|(_, case, ..)| case)),
                 (
                     files::ONLINE,
-                    options.is_some_and(|(_, _, _, online, _)| online),
+                    options.is_some_and(|(_, _, _, online, ..)| online),
+                ),
+                (
+                    files::OFFLINE,
+                    options.is_some_and(|(_, _, _, _, offline, _)| offline),
                 ),
                 (
                     files::HISTORY,
-                    options.is_some_and(|(_, _, _, _, history)| history),
+                    options.is_some_and(|(_, _, _, _, _, history)| history),
                 ),
                 (
                     files::MATCH_REGEX,
@@ -694,6 +735,38 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combined_categories_keep_video_semantics_and_size_units() {
+        let prefs = Preferences {
+            categories: vec![
+                crate::preferences::Category {
+                    name: "视频".into(),
+                    extensions: vec!["mp4".into()],
+                },
+                crate::preferences::Category {
+                    name: "图片".into(),
+                    extensions: vec!["png".into()],
+                },
+            ],
+            ..Preferences::default()
+        };
+        let choices = entries(&prefs);
+        let combined = combine_categories([&choices[1].2, &choices[2].2, &choices[3].2]);
+        assert!(combined.include_folders);
+        assert_eq!(combined.extensions, ["png"]);
+        assert_eq!(combined.video_extensions, ["mp4"]);
+        assert_eq!(
+            combine_categories([&choices[1].2]).kind.as_deref(),
+            Some("folder")
+        );
+        assert_eq!(
+            size_input("1.5 MiB".into()).unwrap().as_deref(),
+            Some("1572864")
+        );
+        assert!(size_input("3 X".into()).is_err());
+        assert!(size_input("1 2".into()).is_err());
+    }
 
     #[test]
     fn native_date_filter_round_trips_an_inclusive_local_day() {

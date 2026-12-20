@@ -199,6 +199,7 @@ pub(super) enum Field {
     Rename(&'static str, String, bool),
     Check(&'static str, bool),
     Choice(&'static str, Vec<String>, usize),
+    Categories(Vec<(String, bool)>),
     Registration(Vec<(String, String)>),
 }
 
@@ -207,6 +208,7 @@ pub(super) enum Value {
     Text(String),
     Check(bool),
     Choice(usize),
+    Categories(Vec<usize>),
     Registration(Vec<(usize, String)>),
 }
 
@@ -228,6 +230,12 @@ impl Values {
         match self.0.next().expect("form field") {
             Value::Choice(value) => value,
             _ => unreachable!("choice field"),
+        }
+    }
+    pub fn categories(&mut self) -> Vec<usize> {
+        match self.0.next().expect("form field") {
+            Value::Categories(rows) => rows,
+            _ => unreachable!("category list"),
         }
     }
     pub fn registrations(&mut self) -> Vec<(usize, String)> {
@@ -257,6 +265,7 @@ impl Field {
     fn height(&self) -> i32 {
         match self {
             Self::Registration(_) => 232,
+            Self::Categories(_) => 216,
             _ => 32,
         }
     }
@@ -412,6 +421,11 @@ unsafe extern "system" fn form_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                             Field::Choice(..) => {
                                 Value::Choice(send(h, CB_GETCURSEL, 0, 0).max(0) as usize)
                             }
+                            Field::Categories(rows) => Value::Categories(
+                                (0..rows.len())
+                                    .filter(|&i| send(h, LB_GETSEL, i, 0) > 0)
+                                    .collect(),
+                            ),
                             Field::Registration(rows) => Value::Registration(
                                 (0..rows.len())
                                     .filter(|&i| {
@@ -552,6 +566,26 @@ fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
                 combo_fill(control, options, *selected);
                 send(control, CB_SETITEMHEIGHT, usize::MAX, px(22) as isize);
                 (*label, control, px(200), false)
+            }
+            Field::Categories(rows) => {
+                let list = child(
+                    hwnd,
+                    id,
+                    w!("LISTBOX"),
+                    "文件分类",
+                    WS_TABSTOP.0
+                        | WS_BORDER.0
+                        | WS_VSCROLL.0
+                        | LBS_MULTIPLESEL as u32
+                        | LBS_NOINTEGRALHEIGHT as u32,
+                    false,
+                )?;
+                for (i, (name, selected)) in rows.iter().enumerate() {
+                    let label = HSTRING::from(name.as_str());
+                    send(list, LB_ADDSTRING, 0, label.as_ptr() as isize);
+                    send(list, LB_SETSEL, usize::from(*selected), i as isize);
+                }
+                ("", list, px(208), true)
             }
             Field::Registration(rows) => {
                 let list = child(

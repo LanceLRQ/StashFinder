@@ -357,7 +357,11 @@ test("saves only reusable conditions and does not apply a draft closed with X", 
   fireEvent.change(dialog.getByLabelText("最小字节数"), {
     target: { value: "100" },
   });
+  const offline = dialog.getByRole("checkbox", { name: "仅离线" });
+  fireEvent.click(offline);
+  expect(offline).toHaveProperty("checked", true);
   fireEvent.click(dialog.getByRole("checkbox", { name: "仅在线" }));
+  expect(offline).toHaveProperty("checked", false);
   fireEvent.change(dialog.getByLabelText("预设名称"), {
     target: { value: "大型 PDF" },
   });

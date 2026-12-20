@@ -151,7 +151,14 @@ impl Indexes {
                             }))
                         });
                         match source {
-                            Ok(Some(source)) => sources.push(source),
+                            Ok(Some(source)) => {
+                                if source.index.partial {
+                                    unavailable.push(format!("{}：部分索引", source.name));
+                                } else if source.needs_validation {
+                                    unavailable.push(format!("{}：索引待校验", source.name));
+                                }
+                                sources.push(source);
+                            }
                             Ok(None) => unavailable
                                 .push(format!("{}：尚无可搜索索引", asset.registration.name)),
                             Err(e) => {
@@ -309,8 +316,13 @@ impl Indexes {
             snapshot.error.as_deref().unwrap_or_default()
         );
         ensure!(
-            !request.options.online_only || !snapshot.discovery_failed,
-            "设备发现失败，无法确认在线分区，请刷新设备或取消仅在线筛选"
+            !request.options.online_only || !request.options.offline_only,
+            "仅在线和仅离线不能同时启用"
+        );
+        ensure!(
+            !(request.options.online_only || request.options.offline_only)
+                || !snapshot.discovery_failed,
+            "设备发现失败，无法确认分区连接状态，请刷新设备或取消在线和离线筛选"
         );
         ensure!(
             !snapshot.busy || !snapshot.assets.is_empty(),
@@ -342,11 +354,28 @@ impl Indexes {
                 "搜索目录分区未登记"
             );
         }
+        if let [id] = request.partitions.as_slice()
+            && let Some(asset) = assets.iter().find(|a| a.registration.partition_id == *id)
+        {
+            ensure!(
+                request.options.include_history || asset.registration.state != "historical",
+                "这是历史分区，请启用「包含历史记录」"
+            );
+            ensure!(
+                !request.options.online_only || asset.connection == "online",
+                "所选分区未确认在线，请取消「仅在线」"
+            );
+            ensure!(
+                !request.options.offline_only || asset.connection == "offline",
+                "所选分区并非已确认离线，请取消「仅离线」"
+            );
+        }
         assets.retain(|a| {
             (request.partitions.is_empty()
                 || request.partitions.contains(&a.registration.partition_id))
                 && (request.options.include_history || a.registration.state != "historical")
                 && (!request.options.online_only || a.connection == "online")
+                && (!request.options.offline_only || a.connection == "offline")
         });
         assets.sort_by(|a, b| {
             a.registration

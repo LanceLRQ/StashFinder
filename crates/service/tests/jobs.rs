@@ -4,6 +4,66 @@ use stashfinder_store::{catalog::Catalog, volume::*};
 use std::time::{Duration, Instant};
 
 #[test]
+fn offline_filter_excludes_unknown_connections_and_reports_scope_conflicts() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::open(temp.path()).unwrap();
+    let offline = indexed_asset(&mut catalog, "Offline", "needle.txt");
+    let mut online = indexed_asset(&mut catalog, "Online", "needle.txt");
+    online.connection = "online".into();
+    let mut unknown = indexed_asset(&mut catalog, "Unknown", "needle.txt");
+    unknown.connection = "unconfirmed".into();
+    let partial = asset_with_index(&mut catalog, "Partial", "other.txt", false);
+    let mut snapshot = Snapshot {
+        assets: vec![offline, online, unknown, partial],
+        ..Default::default()
+    };
+    let jobs = Indexes::start(temp.path().into());
+    let mut request = SearchRequest {
+        replaces: None,
+        filesystem_id: None,
+        text: "needle".into(),
+        names_only: false,
+        partitions: vec![],
+        options: Default::default(),
+    };
+    request.options.offline_only = true;
+    let id = jobs.search(request.clone(), &snapshot).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let page = jobs.page(id, 0).unwrap();
+        if page.done {
+            assert_eq!(page.total, 1);
+            assert_eq!(page.row.unwrap().partition_name, "Offline");
+            assert!(
+                page.unavailable
+                    .iter()
+                    .any(|s| s.contains("Partial：部分索引"))
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    request
+        .partitions
+        .push(snapshot.assets[1].registration.partition_id.clone());
+    assert!(
+        jobs.search(request.clone(), &snapshot)
+            .unwrap_err()
+            .to_string()
+            .contains("离线")
+    );
+    request.options.offline_only = false;
+    snapshot.assets[1].registration.state = "historical".into();
+    assert!(
+        jobs.search(request, &snapshot)
+            .unwrap_err()
+            .to_string()
+            .contains("历史")
+    );
+}
+
+#[test]
 fn offline_search_survives_worker_restart_and_rejects_unregistered_scans() {
     let temp = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::open(temp.path()).unwrap();
@@ -237,6 +297,10 @@ fn catalog_error_is_not_reported_as_an_empty_search() {
 }
 
 fn indexed_asset(catalog: &mut Catalog, name: &str, filename: &str) -> Asset {
+    asset_with_index(catalog, name, filename, true)
+}
+
+fn asset_with_index(catalog: &mut Catalog, name: &str, filename: &str, complete: bool) -> Asset {
     let observation = Observation {
         candidate_id: "not a source volume".into(),
         disk_number: None,
@@ -288,8 +352,12 @@ fn indexed_asset(catalog: &mut Catalog, name: &str, filename: &str) -> Asset {
         },
     ];
     db.write_batch(g, &objects, &entries, &[], None).unwrap();
-    db.complete(g).unwrap();
-    db.publish(g).unwrap();
+    if complete {
+        db.complete(g).unwrap();
+        db.publish(g).unwrap();
+    } else {
+        db.fail_generation(g, "interrupted").unwrap();
+    }
     drop(db);
     Asset {
         registration: catalog.get(&registered.partition_id).unwrap(),

@@ -149,6 +149,7 @@ export type SearchOptions = FileFilter & {
   case_sensitive: boolean;
   mode: string;
   online_only: boolean;
+  offline_only?: boolean;
   include_history: boolean;
   duplicate: string[];
   sort: string;
@@ -182,6 +183,16 @@ export const emptyOptions: SearchOptions = {
   descending: false,
   scope: null,
 };
+export function toggleConnection(
+  options: SearchOptions,
+  field: "online_only" | "offline_only",
+): SearchOptions {
+  return {
+    ...options,
+    online_only: field === "online_only" && !options.online_only,
+    offline_only: field === "offline_only" && !options.offline_only,
+  };
+}
 export function dateBoundary(day: string, end: boolean) {
   if (!day) return null;
   const date = new Date(`${day}T00:00:00`);

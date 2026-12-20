@@ -467,6 +467,7 @@ impl Desktop {
                         (files::MATCH_PATH, "匹配路径\tCtrl+U"),
                         (files::MATCH_REGEX, "使用正则表达式\tCtrl+R"),
                         (files::ONLINE, "仅在线"),
+                        (files::OFFLINE, "仅离线"),
                         (files::HISTORY, "包含历史记录"),
                         (files::QUICK_FILTER, "应用筛选预设…"),
                         (files::PRESETS, "管理筛选预设…"),

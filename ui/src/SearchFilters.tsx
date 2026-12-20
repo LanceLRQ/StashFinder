@@ -7,6 +7,7 @@ import {
   hasFileFilter,
   noFilter,
   selectFilter,
+  toggleConnection,
   type Category,
   type FileFilter,
   type FilterPreset,
@@ -363,9 +364,21 @@ export default function SearchFilters({
             <input
               type="checkbox"
               checked={options.online_only}
-              onChange={(e) => update("online_only", e.target.checked)}
+              onChange={() =>
+                setOptions(toggleConnection(options, "online_only"))
+              }
             />
             仅在线
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={!!options.offline_only}
+              onChange={() =>
+                setOptions(toggleConnection(options, "offline_only"))
+              }
+            />
+            仅离线
           </label>
           <label>
             <input

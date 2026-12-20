@@ -80,6 +80,9 @@ const F_ONLINE: usize = 216;
 const F_HISTORY: usize = 217;
 const F_SORT: usize = 218;
 const F_DESC: usize = 219;
+const F_OFFLINE: usize = 220;
+const F_CATEGORIES: usize = 221;
+const F_DATES: usize = 222;
 
 // Control IDs for Reference & Bookmark dialogs.
 const REF_LIST: usize = 300;
@@ -1834,7 +1837,7 @@ pub(super) fn open_filter_modal_with_preset(
             LPARAM((&raw mut state) as isize),
         )
     };
-    if res == -1 {
+    if res != 1 {
         return (None, None);
     }
     (state.result, state.saved_preset)
@@ -1873,6 +1876,89 @@ unsafe extern "system" fn filter_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     return 1;
                 }
                 match id {
+                    F_ONLINE | F_OFFLINE if event == BN_CLICKED as usize => {
+                        let other = if id == F_ONLINE { F_OFFLINE } else { F_ONLINE };
+                        if let Ok(h) = GetDlgItem(Some(hwnd), other as i32) {
+                            check(h, false);
+                        }
+                        1
+                    }
+                    F_CATEGORIES => {
+                        let categories = &modal.presets[1..modal.prefs.categories.len() + 2];
+                        let current = match parse_filter_rule_controls(hwnd) {
+                            Ok(rule) => rule,
+                            Err(error) => {
+                                info(hwnd, "筛选条件无效", &format!("{error:#}"));
+                                return 1;
+                            }
+                        };
+                        let rows = categories
+                            .iter()
+                            .map(|(_, name, rule)| {
+                                let selected = if rule.kind.is_some() {
+                                    current.include_folders || current.kind == rule.kind
+                                } else {
+                                    rule.extensions
+                                        .iter()
+                                        .all(|e| current.extensions.contains(e))
+                                        && rule
+                                            .video_extensions
+                                            .iter()
+                                            .all(|e| current.video_extensions.contains(e))
+                                };
+                                (name.clone(), selected)
+                            })
+                            .collect();
+                        if let Ok(Some(mut values)) =
+                            form(hwnd, "选择分类（匹配任一项）", &[Field::Categories(rows)])
+                        {
+                            let mut rule = dialogs::combine_categories(
+                                values.categories().into_iter().map(|i| &categories[i].2),
+                            );
+                            rule.size = current.size;
+                            rule.created = current.created;
+                            rule.modified = current.modified;
+                            fill_filter_rule_controls(hwnd, &rule);
+                            if let Ok(h) = GetDlgItem(Some(hwnd), F_PRESET as i32) {
+                                send(h, CB_SETCURSEL, 0, 0);
+                            }
+                        }
+                        1
+                    }
+                    F_DATES => {
+                        let fields = [
+                            Field::Choice(
+                                "日期字段",
+                                vec!["修改日期".into(), "创建日期".into()],
+                                0,
+                            ),
+                            Field::Choice(
+                                "时间范围",
+                                vec![
+                                    "今天".into(),
+                                    "最近 7 天".into(),
+                                    "最近 30 天".into(),
+                                    "最近 90 天".into(),
+                                ],
+                                1,
+                            ),
+                        ];
+                        if let Ok(Some(mut values)) = form(hwnd, "常用日期", &fields) {
+                            let (min, max) = if values.choice() == 0 {
+                                (F_MOD_MIN, F_MOD_MAX)
+                            } else {
+                                (F_CRE_MIN, F_CRE_MAX)
+                            };
+                            let today = chrono::Local::now().date_naive();
+                            let first = today - chrono::Days::new([0, 6, 29, 89][values.choice()]);
+                            for (id, date) in [(min, first), (max, today)] {
+                                if let Ok(h) = GetDlgItem(Some(hwnd), id as i32) {
+                                    set_text(h, &date.to_string());
+                                }
+                            }
+                        }
+                        1
+                    }
                     F_CLEAR => {
                         fill_filter_rule_controls(hwnd, &FileFilter::default());
                         if let Ok(cb) = GetDlgItem(Some(hwnd), F_PRESET as i32) {
@@ -2115,16 +2201,33 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         font,
         gx + lw,
         gy,
-        cw - 2 * pad - lw - px(28),
+        fw,
         px(25),
     )?;
+    for (i, (id, label)) in [(F_CATEGORIES, "分类多选…"), (F_DATES, "常用日期…")]
+        .into_iter()
+        .enumerate()
+    {
+        make_ctrl(
+            hwnd,
+            id,
+            w!("BUTTON"),
+            label,
+            WS_TABSTOP.0,
+            font,
+            col2 + i as i32 * px(132),
+            gy,
+            px(122),
+            px(26),
+        )?;
+    }
     gy += px(34);
 
     make_ctrl(
         hwnd,
         0,
         w!("STATIC"),
-        "最小字节数",
+        "最小大小",
         0,
         font,
         gx,
@@ -2148,7 +2251,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         hwnd,
         0,
         w!("STATIC"),
-        "最大字节数",
+        "最大大小",
         0,
         font,
         col2,
@@ -2273,6 +2376,11 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
     )?;
     send(cmax, EM_SETCUEBANNER, 1, w!("YYYY-MM-DD").as_ptr() as isize);
 
+    for id in [F_SIZE_MIN, F_SIZE_MAX] {
+        // SAFETY: Both edit controls belong to this dialog.
+        let h = unsafe { GetDlgItem(Some(hwnd), id as i32) }?;
+        send(h, EM_SETCUEBANNER, 1, w!("字节、MB、GiB").as_ptr() as isize);
+    }
     fill_filter_rule_controls(hwnd, &modal.initial_rule);
     y += g1_h + px(12);
 
@@ -2422,11 +2530,12 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         check(desc, opts.descending);
         sy += px(36);
 
-        let chk_w = (cw - 2 * pad - px(28)) / 4;
+        let chk_w = (cw - 2 * pad - px(28)) / 5;
         for (i, (id, label, val)) in [
             (F_NAMES_ONLY, "仅文件名", *names_only),
             (F_CASE, "区分大小写", opts.case_sensitive),
             (F_ONLINE, "仅在线", opts.online_only),
+            (F_OFFLINE, "仅离线", opts.offline_only),
             (F_HISTORY, "包含历史记录", opts.include_history),
         ]
         .into_iter()
@@ -2532,8 +2641,8 @@ fn parse_filter_rule_controls(hwnd: HWND) -> Result<FileFilter> {
         include_folders: kind == 3,
         kind: [None, Some("file".into()), Some("folder".into()), None][kind].clone(),
         size: Range {
-            min: dialogs::optional(read_text(F_SIZE_MIN)),
-            max: dialogs::optional(read_text(F_SIZE_MAX)),
+            min: dialogs::size_input(read_text(F_SIZE_MIN))?,
+            max: dialogs::size_input(read_text(F_SIZE_MAX))?,
         },
         modified: Range {
             min: dialogs::date_boundary(read_text(F_MOD_MIN), false)?,
@@ -2587,6 +2696,7 @@ fn parse_filter_modal(
                 case_sensitive: get_chk(F_CASE),
                 duplicate,
                 online_only: get_chk(F_ONLINE),
+                offline_only: get_chk(F_OFFLINE),
                 include_history: get_chk(F_HISTORY),
                 sort,
                 descending: get_chk(F_DESC),

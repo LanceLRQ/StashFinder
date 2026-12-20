@@ -92,7 +92,21 @@ pub(super) fn bytes(count: u64) -> String {
     }
     format!("{count} B")
 }
-fn date(time: Option<u64>) -> String {
+pub(super) fn scope_label(asset: &Asset) -> String {
+    let registration = &asset.registration;
+    let name = &registration.name;
+    let id = registration
+        .filesystem_id
+        .chars()
+        .take(8)
+        .collect::<String>();
+    if registration.state == "historical" {
+        format!("{name} · 历史 · {} · {id}", date(registration.last_seen))
+    } else {
+        format!("{name} · {} · {id}", connection(asset))
+    }
+}
+pub(super) fn date(time: Option<u64>) -> String {
     time.and_then(|t| i64::try_from(t).ok())
         .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
         .map_or("未知".into(), |t| {
