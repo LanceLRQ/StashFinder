@@ -5,6 +5,7 @@ mod files;
 mod images;
 mod inspector;
 mod library;
+mod menus;
 mod modals;
 mod operations;
 mod state;
@@ -14,7 +15,7 @@ use self::{
     chrome::{ButtonKind, SPLITTER_PREVIEW_ID, SPLITTER_TREE_ID},
     controls::*,
     state::*,
-    theme::{Glyphs, LayoutPrefs, Theme},
+    theme::{Appearance, Glyphs, LayoutPrefs, Theme},
 };
 use crate::{
     preferences::{self, Preferences},
@@ -33,8 +34,10 @@ use std::{
 use windows::Win32::{
     Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DT_CENTER, DT_NOPREFIX,
-        DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, HDC, PAINTSTRUCT,
-        SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+        DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, GetMonitorInfoW,
+        HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, PAINTSTRUCT,
+        RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow, SRCCOPY, SelectObject, SetBkColor,
+        SetBkMode, SetTextColor, TRANSPARENT,
     },
     UI::Shell::{DefSubclassProc, SetWindowSubclass},
 };
@@ -116,6 +119,7 @@ struct Desktop {
     task_retry: HWND,
     task_resume: HWND,
     tree: HWND,
+    tree_icons: Cell<HIMAGELIST>,
     preview: HWND,
     inspector_state: inspector::InspectorState,
     inspector_buttons: [HWND; 3],
@@ -140,8 +144,10 @@ struct Desktop {
     assets_pending: Cell<bool>,
     registering: Cell<bool>,
     task_refresh: Cell<u8>,
-    tree_locations: RefCell<Vec<Location>>,
+    tree_locations: RefCell<Vec<menus::TreeNode>>,
+    menu_request: Cell<u64>,
     tree_pending: RefCell<std::collections::HashSet<isize>>,
+    tree_reveal_wait: Cell<Option<isize>>,
     tree_group: Cell<u64>,
     operation: std::sync::Arc<crate::file_operations::Operations>,
     exporting: crate::search_export::SearchExport,
@@ -214,27 +220,47 @@ pub(super) fn run() -> Result<()> {
             }) != 0,
             "原生工作区注册失败"
         );
-        let dpi = GetDpiForSystem() as i32;
+        let dpi = GetDpiForSystem();
+        let layout_prefs = LayoutPrefs::load(&config);
+        let maximized = layout_prefs.maximized;
+        let saved = layout_prefs.window_rect().and_then(|rect| {
+            let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+            let info = monitor_info(monitor)?;
+            let (mut xdpi, mut ydpi) = (dpi, dpi);
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut xdpi, &mut ydpi);
+            Some(theme::clamp_window_rect(
+                rect,
+                info.rcWork,
+                theme::scale_px(640, xdpi),
+                theme::scale_px(400, ydpi),
+            ))
+        });
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
             w!("StashFinder"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            1280 * dpi / 96,
-            800 * dpi / 96,
+            saved.map_or(CW_USEDEFAULT, |r| r.left),
+            saved.map_or(CW_USEDEFAULT, |r| r.top),
+            saved.map_or(theme::scale_px(1280, dpi), |r| r.right - r.left),
+            saved.map_or(theme::scale_px(800, dpi), |r| r.bottom - r.top),
             None,
             None,
             Some(hinstance),
             None,
         )?;
-        theme::apply_dwm_chrome(hwnd, theme::LIGHT.tab_strip_bg);
-        let window = Rc::new(Desktop::new(hwnd, config, local)?);
+        let window = Rc::new(Desktop::new(hwnd, config, local, layout_prefs)?);
         DESKTOP.set(Some(window.clone()));
         window.rebuild_tabs();
         window.present(true);
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        let _ = ShowWindow(
+            hwnd,
+            if maximized {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOWNORMAL
+            },
+        );
         window.refresh_assets(false);
         SetTimer(Some(hwnd), TICK, 250, None);
         let mut msg = MSG::default();
@@ -243,6 +269,14 @@ pub(super) fn run() -> Result<()> {
             ensure!(available >= 0, "无法读取 Windows 消息");
             if available == 0 {
                 break;
+            }
+            if msg.message == WM_XBUTTONUP
+                && IsChild(hwnd, msg.hwnd).as_bool()
+                && window
+                    .message(msg.message, msg.wParam, msg.lParam)
+                    .is_some()
+            {
+                continue;
             }
             if !window.key(&msg)
                 && (!(msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd).as_bool())
@@ -256,6 +290,17 @@ pub(super) fn run() -> Result<()> {
         window.release_searches();
     }
     Ok(())
+}
+
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The monitor query writes into the sized structure on this stack.
+    unsafe { GetMonitorInfoW(monitor, &mut info) }
+        .as_bool()
+        .then_some(info)
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -305,16 +350,52 @@ unsafe extern "system" fn search_edit(
     result
 }
 
+unsafe extern "system" fn list_header_notify(
+    hwnd: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    if message == WM_NOTIFY
+        && let Some(app) = DESKTOP.with(|desktop| desktop.borrow().clone())
+    {
+        // SAFETY: WM_NOTIFY carries an NMHDR for the lifetime of this synchronous call.
+        let hdr = unsafe { &*(l.0 as *const NMHDR) };
+        if hdr.code == NM_RCLICK
+            && let Some(result) = app.notification(l)
+        {
+            return LRESULT(result);
+        }
+        if hdr.code == NM_CUSTOMDRAW
+            && app.theme.borrow().appearance == Appearance::Dark
+            && hdr.hwndFrom.0 as isize == send(hwnd, LVM_GETHEADER, 0, 0)
+        {
+            // SAFETY: The header sends NMCUSTOMDRAW for this notification.
+            return chrome::draw_dark_header(&app.theme.borrow(), unsafe {
+                &*(l.0 as *const NMCUSTOMDRAW)
+            });
+        }
+    }
+    // SAFETY: Unhandled messages continue through the list's subclass chain.
+    unsafe { DefSubclassProc(hwnd, message, w, l) }
+}
+
 impl Desktop {
-    fn new(hwnd: HWND, config: PathBuf, local_path: PathBuf) -> Result<Self> {
+    fn new(
+        hwnd: HWND,
+        config: PathBuf,
+        local_path: PathBuf,
+        layout_prefs: LayoutPrefs,
+    ) -> Result<Self> {
         let config_path = config.join("preferences.json");
         let prefs = preferences::read(&config_path);
         let preference_error = prefs.as_ref().err().map(|e| format!("设置读取失败：{e:#}"));
         let preferences = prefs.unwrap_or_default();
         // SAFETY: Queries the live workspace window's DPI.
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-        let theme = Theme::new(dpi);
-        let layout_prefs = LayoutPrefs::load(&config);
+        let theme = Theme::new(dpi, Appearance::current(preferences.theme));
         let (sender, receiver) = std::sync::mpsc::channel();
         let make = |id, class, title, style, edge| child(hwnd, id, class, title, style, edge);
         let flat_button =
@@ -430,7 +511,6 @@ impl Desktop {
             0,
             (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP) as isize,
         );
-        theme::apply_explorer_theme(list);
 
         let tree = make(
             233,
@@ -439,7 +519,6 @@ impl Desktop {
             WS_TABSTOP.0 | TVS_HASBUTTONS | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT,
             false,
         )?;
-        theme::configure_tree(tree, dpi);
 
         let group_assets = make(
             GROUP_ASSETS,
@@ -525,7 +604,14 @@ impl Desktop {
             task_retry: flat_button(library::RETRY_TASK, "重试", ButtonKind::Toolbar, None)?,
             task_resume: flat_button(library::RESUME, "继续分区", ButtonKind::Toolbar, None)?,
             tree,
-            preview: make(234, inspector::INSPECTOR_CLASS, "详情与预览", 0, false)?,
+            tree_icons: Cell::default(),
+            preview: make(
+                234,
+                inspector::INSPECTOR_CLASS,
+                "详情与预览",
+                WS_TABSTOP.0,
+                false,
+            )?,
             inspector_state: inspector::InspectorState::default(),
             inspector_buttons: [
                 flat_button(inspector::INSPECTOR_ACT_BASE, "", ButtonKind::Outline, None)?,
@@ -565,7 +651,9 @@ impl Desktop {
             task_refresh: Cell::new(0),
             tray: runtime::active(),
             tree_locations: RefCell::new(vec![]),
+            menu_request: Cell::new(0),
             tree_pending: Default::default(),
+            tree_reveal_wait: Cell::new(None),
             tree_group: Cell::new(0),
             operation: Default::default(),
             exporting: Default::default(),
@@ -582,6 +670,7 @@ impl Desktop {
                 .enable_all()
                 .build()?,
         };
+        result.apply_control_colors();
         result.apply_theme_fonts();
         result.update_query_cue();
         result.refresh_status_right();
@@ -591,11 +680,66 @@ impl Desktop {
         // SAFETY: The subclass and its callbacks are confined to this UI thread.
         unsafe {
             SetWindowSubclass(result.query, Some(search_edit), 1, 0).ok()?;
+            SetWindowSubclass(result.list, Some(list_header_notify), 1, 0).ok()?;
+            SetWindowSubclass(result.status, Some(chrome::status_proc), 1, 0).ok()?;
         }
         if result.tray {
             result.tray_icon(true)?;
         }
+        result.init_tree_icons();
         Ok(result)
+    }
+
+    fn apply_theme(&self) {
+        let appearance = Appearance::current(self.preferences.borrow().theme);
+        if self.theme.borrow_mut().update_appearance(appearance) {
+            self.apply_control_colors();
+            self.refresh_image_backgrounds();
+            // SAFETY: Queue a single repaint for the workspace and its child controls.
+            unsafe {
+                let _ = RedrawWindow(
+                    Some(self.hwnd),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
+            }
+        }
+    }
+
+    fn apply_control_colors(&self) {
+        let (appearance, p) = {
+            let theme = self.theme.borrow();
+            (theme.appearance, theme.palette)
+        };
+        let hc = appearance == Appearance::HighContrast;
+        theme::apply_dwm_chrome(
+            self.hwnd,
+            (!hc).then_some(p.tab_strip_bg),
+            appearance == Appearance::Dark,
+        );
+        theme::apply_list_theme(self.list, appearance, p);
+        for hwnd in [
+            self.tree,
+            self.query,
+            self.scope,
+            self.task_partition_picker,
+            self.status,
+        ] {
+            theme::apply_control_theme(hwnd, appearance);
+        }
+        send(
+            self.tree,
+            TVM_SETBKCOLOR,
+            0,
+            if hc { -1 } else { p.content_bg.0 as isize },
+        );
+        send(
+            self.tree,
+            TVM_SETTEXTCOLOR,
+            0,
+            if hc { -1 } else { p.text.0 as isize },
+        );
     }
 
     fn apply_theme_fonts(&self) {
@@ -680,17 +824,24 @@ impl Desktop {
                 self.paint();
                 return Some(0);
             }
-            WM_CTLCOLOREDIT => {
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+                self.apply_theme();
+                return None;
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 let target = HWND(l.0 as *mut _);
-                if target == self.query {
+                if target == self.query || message == WM_CTLCOLORLISTBOX {
                     let dc = HDC(w.0 as *mut _);
                     let theme = self.theme.borrow();
-                    // SAFETY: Configures crisp white background for the borderless search input.
+                    if theme.appearance == Appearance::HighContrast {
+                        return None;
+                    }
+                    // SAFETY: The DC is supplied for the duration of this control's paint.
                     unsafe {
                         SetTextColor(dc, theme.palette.text);
                         SetBkColor(dc, theme.palette.input_bg);
                     }
-                    return Some(theme.content_brush.0 as isize);
+                    return Some(theme.input_brush.0 as isize);
                 }
                 return None;
             }
@@ -701,6 +852,10 @@ impl Desktop {
                 let rect = unsafe { &*(l.0 as *const RECT) };
                 if self.theme.borrow_mut().update_dpi(dpi) {
                     self.apply_theme_fonts();
+                    self.apply_columns();
+                    self.init_tree_icons();
+                    let layout = self.tabs.borrow().active().layout.clone();
+                    self.set_view(layout);
                 }
                 place(
                     self.hwnd,
@@ -723,6 +878,28 @@ impl Desktop {
                 }
             }
             WM_COMMAND => self.command(w.0 & 0xffff, w.0 >> 16),
+            WM_XBUTTONUP | WM_APPCOMMAND
+                if matches!(self.tabs.borrow().active().pane, Page::Browse(_)) =>
+            {
+                use windows::Win32::System::SystemServices::{
+                    APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD,
+                };
+                let command = if message == WM_XBUTTONUP {
+                    match (w.0 >> 16) as u16 {
+                        XBUTTON1 => BACK,
+                        XBUTTON2 => FORWARD,
+                        _ => return None,
+                    }
+                } else {
+                    match (l.0 as u32 >> 16) & 0x0fff {
+                        id if id == APPCOMMAND_BROWSER_BACKWARD.0 => BACK,
+                        id if id == APPCOMMAND_BROWSER_FORWARD.0 => FORWARD,
+                        _ => return None,
+                    }
+                };
+                self.navigate(command);
+                return Some(1);
+            }
             WM_NOTIFY => return self.notification(l),
             WM_INITMENUPOPUP => self.update_menu(),
             DRAIN => {
@@ -995,6 +1172,14 @@ impl Desktop {
             (false, false, true, k) if k == VK_LEFT.0 => BACK,
             (false, false, true, k) if k == VK_RIGHT.0 => FORWARD,
             (false, false, true, k) if k == VK_UP.0 => UP,
+            (false, false, false, k)
+                if k == VK_BACK.0
+                    && !focus_is_edit
+                    && msg.hwnd == self.list
+                    && matches!(self.tabs.borrow().active().pane, Page::Browse(_)) =>
+            {
+                UP
+            }
             (false, false, true, k) if !focus_is_edit && k == VK_RETURN.0 => files::PROPERTIES,
             (false, false, false, k) if focus_is_edit && k == VK_RETURN.0 => SUBMIT,
             (false, false, false, k) if msg.hwnd == self.list && k == VK_RETURN.0 => files::OPEN,
@@ -1006,6 +1191,7 @@ impl Desktop {
                 }
             }
             (false, false, false, k) if !focus_is_edit && k == VK_F2.0 => files::RENAME,
+            (false, _, false, k) if msg.hwnd == self.list && k == VK_APPS.0 => files::CONTEXT_MENU,
             (false, true, false, k) if msg.hwnd == self.list && k == VK_F10.0 => {
                 files::CONTEXT_MENU
             }
@@ -1069,14 +1255,15 @@ impl Desktop {
             };
             let search = matches!(tab.pane, Page::Search(_));
             let home = matches!(tab.pane, Page::Overview);
+            let tasks = matches!(tab.pane, Page::Tasks);
             (
                 browse.is_some(),
                 search,
                 home,
-                matches!(tab.pane, Page::Tasks),
+                tasks,
                 browse.is_some_and(|b| b.tree),
                 browse.is_some_and(|b| b.breadcrumbs),
-                (browse.is_some() || search) && tab.preview || home,
+                (browse.is_some() || search) && tab.preview || home || tasks,
             )
         };
         let toolbar = home || search || browse;
@@ -1195,7 +1382,7 @@ impl Desktop {
             }
         } else if tasks {
             self.update_task_filter_controls();
-            let widths = [px(74), px(52), px(64), px(52)];
+            let widths = [px(104), px(74), px(88), px(74)];
             let mut lx = pad_x;
             for (i, group) in self.task_groups.into_iter().enumerate() {
                 place(group, lx, cy, widths[i], btn_h);
@@ -1383,6 +1570,30 @@ impl Desktop {
         if self.guard_close() {
             return;
         }
+        // SAFETY: Capture normal placement before hiding or destroying the workspace.
+        unsafe {
+            let mut placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if IsWindowVisible(self.hwnd).as_bool()
+                && GetWindowPlacement(self.hwnd, &mut placement).is_ok()
+            {
+                let rect = placement.rcNormalPosition;
+                if let Some(info) = monitor_info(MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST)) {
+                    // Normal placement is in workspace coordinates; window creation uses screen coordinates.
+                    let mut prefs = self.layout_prefs.borrow_mut();
+                    prefs.window_x = Some(rect.left + (info.rcWork.left - info.rcMonitor.left));
+                    prefs.window_y = Some(rect.top + (info.rcWork.top - info.rcMonitor.top));
+                    prefs.window_width = Some(rect.right - rect.left);
+                    prefs.window_height = Some(rect.bottom - rect.top);
+                    prefs.maximized = placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
+                        || (placement.showCmd == SW_SHOWMINIMIZED.0 as u32
+                            && placement.flags.contains(WPF_RESTORETOMAXIMIZED));
+                    let _ = prefs.save();
+                }
+            }
+        }
         if self.tray && !force {
             show(self.hwnd, false);
         } else {
@@ -1420,7 +1631,12 @@ impl Desktop {
     fn restore(&self) {
         // SAFETY: Only our application's window is shown and brought forward.
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            let command = if IsIconic(self.hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            let _ = ShowWindow(self.hwnd, command);
             let _ = SetForegroundWindow(self.hwnd);
         }
     }
@@ -1446,11 +1662,18 @@ impl Desktop {
     }
 
     fn context_menu(&self, items: &[(usize, &str)], point: Option<POINT>) {
+        if let Some(id) = self.choose_context_menu(items, point) {
+            self.command(id, 0);
+        }
+    }
+
+    fn choose_context_menu(&self, items: &[(usize, &str)], point: Option<POINT>) -> Option<usize> {
+        if items.is_empty() {
+            return None;
+        }
         // SAFETY: The temporary menu and all labels live through the Win32 modal popup.
         unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
+            let menu = CreatePopupMenu().ok()?;
             for &(id, name) in items {
                 let _ = AppendMenuW(
                     menu,
@@ -1459,10 +1682,11 @@ impl Desktop {
                     &HSTRING::from(name),
                 );
             }
-            let mut point = point.unwrap_or_default();
-            if point == POINT::default() {
-                let _ = GetCursorPos(&mut point);
-            }
+            let point = point.unwrap_or_else(|| {
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                p
+            });
             let _ = SetForegroundWindow(self.hwnd);
             let result = TrackPopupMenu(
                 menu,
@@ -1475,9 +1699,7 @@ impl Desktop {
             )
             .0;
             let _ = DestroyMenu(menu);
-            if result > 0 {
-                self.command(result as usize, 0);
-            }
+            (result > 0).then_some(result as usize)
         }
     }
 }

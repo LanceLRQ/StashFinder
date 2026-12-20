@@ -77,8 +77,57 @@ impl InspectorModel {
 pub(super) struct InspectorState {
     pub model: RefCell<InspectorModel>,
     pub scroll_y: Cell<i32>,
-    pub content_height: Cell<i32>,
+    bar: Cell<ScrollBar>,
+    thumb_grab: Cell<Option<i32>>,
     pub paint_count: Cell<u32>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ScrollBar {
+    page: i32,
+    max_scroll: i32,
+    inset: i32,
+    thumb_height: i32,
+    travel: i32,
+}
+
+impl ScrollBar {
+    fn new(page: i32, content: i32, dpi: u32) -> Self {
+        let inset = scale_px(4, dpi);
+        let track = (page - 2 * inset).max(0);
+        let proportional = (i64::from(track) * i64::from(page) / i64::from(content.max(1))) as i32;
+        let thumb_height = proportional.clamp(scale_px(28, dpi).min(track), track);
+        Self {
+            page,
+            max_scroll: (content - page).max(0),
+            inset,
+            thumb_height,
+            travel: track - thumb_height,
+        }
+    }
+
+    fn thumb_top(self, scroll: i32) -> i32 {
+        self.inset
+            + (f64::from(scroll) * f64::from(self.travel) / f64::from(self.max_scroll.max(1)))
+                .round() as i32
+    }
+
+    fn drag_offset(self, y: i32, grab: i32) -> i32 {
+        if self.travel == 0 {
+            return 0;
+        }
+        let position = (y - grab - self.inset).clamp(0, self.travel);
+        (f64::from(position) * f64::from(self.max_scroll) / f64::from(self.travel)).round() as i32
+    }
+}
+
+impl InspectorState {
+    fn scroll_to(&self, hwnd: HWND, offset: i32) {
+        let next = offset.clamp(0, self.bar.get().max_scroll);
+        if self.scroll_y.replace(next) != next {
+            invalidate(hwnd);
+        }
+    }
 }
 
 pub(super) fn register_inspector_class(hinstance: HINSTANCE) -> Result<()> {
@@ -195,6 +244,9 @@ unsafe extern "system" fn inspector_proc(
         // SAFETY: Standard fallback before Desktop is installed.
         return unsafe { DefWindowProcW(hwnd, message, w, l) };
     };
+    let state = &app.inspector_state;
+    let bar = state.bar.get();
+    let y = i32::from((l.0 >> 16) as i16);
     match message {
         WM_ERASEBKGND => return LRESULT(1),
         WM_INSPECTOR_PAINT_COUNT => {
@@ -207,21 +259,73 @@ unsafe extern "system" fn inspector_proc(
             paint_inspector_window(&app, hwnd);
             return LRESULT(0);
         }
-        WM_MOUSEWHEEL => {
-            let delta = i16::from_ne_bytes(((w.0 >> 16) as u16).to_ne_bytes()) as i32;
+        WM_GETDLGCODE => return LRESULT(DLGC_WANTARROWS as isize),
+        WM_LBUTTONDOWN => {
             let mut client = RECT::default();
-            // SAFETY: Queries client rect of our live inspector window.
-            if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
-                let view_h = (client.bottom - client.top).max(1);
-                let max_scroll = (app.inspector_state.content_height.get() - view_h).max(0);
-                let step = (app.theme.borrow().dpi as i32 * 40 / 96).max(24);
-                let cur = app.inspector_state.scroll_y.get();
-                let next = if delta > 0 { cur - step } else { cur + step }.clamp(0, max_scroll);
-                if next != cur {
-                    app.inspector_state.scroll_y.set(next);
-                    invalidate(hwnd);
+            // SAFETY: Focus and mouse capture are confined to this live child window.
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
+                if bar.max_scroll > 0
+                    && GetClientRect(hwnd, &mut client).is_ok()
+                    && i32::from(l.0 as i16) >= client.right - scale_px(12, app.theme.borrow().dpi)
+                {
+                    let current = state.scroll_y.get();
+                    let top = bar.thumb_top(current);
+                    if (top..top + bar.thumb_height).contains(&y) {
+                        state.thumb_grab.set(Some(y - top));
+                        SetCapture(hwnd);
+                    } else {
+                        state.scroll_to(
+                            hwnd,
+                            if y < top {
+                                current - bar.page
+                            } else {
+                                current + bar.page
+                            },
+                        );
+                    }
                 }
             }
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            if let Some(grab) = state.thumb_grab.get() {
+                state.scroll_to(hwnd, bar.drag_offset(y, grab));
+                return LRESULT(0);
+            }
+        }
+        WM_LBUTTONUP if state.thumb_grab.take().is_some() => {
+            // SAFETY: Capture belongs to this drag until released or WM_CAPTURECHANGED arrives.
+            let _ = unsafe { ReleaseCapture() };
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            state.thumb_grab.set(None);
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = i32::from((w.0 >> 16) as i16);
+            let step = scale_px(40, app.theme.borrow().dpi);
+            state.scroll_to(
+                hwnd,
+                state.scroll_y.get() - delta * step / WHEEL_DELTA as i32,
+            );
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            let current = state.scroll_y.get();
+            let line = scale_px(24, app.theme.borrow().dpi);
+            let next = match VIRTUAL_KEY(w.0 as u16) {
+                VK_UP => current - line,
+                VK_DOWN => current + line,
+                VK_PRIOR => current - bar.page,
+                VK_NEXT => current + bar.page,
+                VK_HOME => 0,
+                VK_END => bar.max_scroll,
+                // SAFETY: Preserve the standard handling of unrelated keyboard input.
+                _ => return unsafe { DefWindowProcW(hwnd, message, w, l) },
+            };
+            state.scroll_to(hwnd, next);
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
@@ -640,28 +744,18 @@ fn paint_inspector_content(app: &Desktop, dc: HDC, rect: RECT) {
     }
 
     let total_content = (y + scroll_y + px(10)).max(0);
-    app.inspector_state.content_height.set(total_content);
-
-    // Subtle Win11 overlay scroll thumb when content overflows.
-    let view_h = (rect.bottom - rect.top).max(1);
-    if total_content > view_h {
-        let max_scroll = (total_content - view_h).max(1);
-        let clamped = scroll_y.clamp(0, max_scroll);
-        if clamped != scroll_y {
-            app.inspector_state.scroll_y.set(clamped);
-        }
-        let thumb_h = ((view_h as f32 / total_content as f32) * view_h as f32)
-            .round()
-            .max(px(28) as f32) as i32;
-        let track = (view_h - thumb_h - px(8)).max(1);
-        let thumb_y = px(4) + ((clamped as f32 / max_scroll as f32) * track as f32).round() as i32;
+    let bar = ScrollBar::new((rect.bottom - rect.top).max(0), total_content, theme.dpi);
+    app.inspector_state.bar.set(bar);
+    app.inspector_state.scroll_to(app.preview, scroll_y);
+    if bar.max_scroll > 0 && bar.thumb_height > 0 {
+        let thumb_y = bar.thumb_top(app.inspector_state.scroll_y.get());
         draw_rounded_box(
             dc,
             RECT {
                 left: rect.right - px(6),
                 top: thumb_y,
                 right: rect.right - px(2),
-                bottom: thumb_y + thumb_h,
+                bottom: thumb_y + bar.thumb_height,
             },
             px(2),
             p.control_border,
@@ -698,6 +792,9 @@ fn badge_colors(p: Palette, tone: BadgeTone) -> (COLORREF, COLORREF) {
 
 impl Desktop {
     pub(super) fn list_custom_draw(&self, l: LPARAM) -> Option<isize> {
+        if self.theme.borrow().appearance == Appearance::HighContrast {
+            return Some(CDRF_DODEFAULT as isize);
+        }
         // SAFETY: Called only on `NM_CUSTOMDRAW` sent by our live `self.list`.
         let cd = unsafe { &mut *(l.0 as *mut NMLVCUSTOMDRAW) };
         let stage = cd.nmcd.dwDrawStage;
@@ -993,6 +1090,17 @@ fn paint_capacity_cell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumb_drag_preserves_grab_point_and_reaches_both_ends() {
+        let bar = ScrollBar::new(100, 400, 96);
+        assert_eq!(bar.max_scroll, 300);
+        assert_eq!(bar.drag_offset(bar.thumb_top(150) + 7, 7), 150);
+        assert_eq!(bar.drag_offset(-20, 7), 0);
+        assert_eq!(bar.drag_offset(150, 7), 300);
+        assert_eq!(ScrollBar::new(200, 80, 96).max_scroll, 0);
+        assert_eq!(ScrollBar::new(5, 800, 96).drag_offset(2, 1), 0);
+    }
 
     #[test]
     fn inspector_plain_summary_includes_structured_fields_and_warnings() {

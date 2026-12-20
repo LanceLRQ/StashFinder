@@ -48,7 +48,7 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
             {
                 let mut pid = 0;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                if pid == process.0.id() {
+                if pid == process.0.id() && IsWindowVisible(hwnd).as_bool() {
                     found = Some(hwnd);
                     break;
                 }
@@ -104,6 +104,8 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         // must not trigger spurious inspector repaints.
         sleep(Duration::from_millis(600));
         let paints_before = SendMessageW(inspector, WM_INSPECTOR_PAINT_COUNT, None, None).0;
+        SendMessageW(window, WM_SETTINGCHANGE, None, None);
+        SendMessageW(inspector, WM_KEYDOWN, Some(WPARAM(0x24)), None); // Home at the top.
         sleep(Duration::from_millis(2000));
         let paints_after = SendMessageW(inspector, WM_INSPECTOR_PAINT_COUNT, None, None).0;
         assert_eq!(
@@ -138,6 +140,17 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         command(200); // New browse tab.
         assert!(!is_overview());
         assert!(IsWindowVisible(splitter_tree).as_bool());
+        let tree = GetDlgItem(Some(window), 233).unwrap();
+        assert_ne!(
+            SendMessageW(
+                tree,
+                windows::Win32::UI::Controls::TVM_GETIMAGELIST,
+                None,
+                None
+            )
+            .0,
+            0
+        );
         let back = GetDlgItem(Some(window), 213).unwrap();
         let crumbs = FindWindowExW(
             Some(window),
@@ -169,6 +182,22 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         SendMessageW(history, BM_CLICK, None, None);
         assert_eq!(SendMessageW(history, BM_GETCHECK, None, None).0, 1);
         assert_eq!(GetLastActivePopup(window), window);
+        assert!(IsWindowVisible(inspector).as_bool());
+        let recent = GetDlgItem(Some(window), 315).unwrap();
+        SendMessageW(recent, BM_CLICK, None, None);
+        assert_eq!(SendMessageW(recent, BM_GETCHECK, None, None).0, 1);
+        PostMessageW(Some(window), WM_COMMAND, WPARAM(313), LPARAM(0)).unwrap();
+        let progress = wait_for_owned_dialog(window, 405);
+        let refresh = GetDlgItem(Some(progress), 405).unwrap();
+        SendMessageW(refresh, BM_CLICK, None, None);
+        assert_eq!(GetLastActivePopup(window), progress);
+        assert!(IsWindowVisible(GetDlgItem(Some(progress), 401).unwrap()).as_bool());
+        SendMessageW(
+            progress,
+            WM_COMMAND,
+            Some(WPARAM(IDCANCEL.0 as usize)),
+            None,
+        );
 
         command(202);
         assert_eq!(count(), 3);
@@ -177,6 +206,13 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         let dialog = wait_for_owned_dialog(window, 10);
         let categories = GetDlgItem(Some(dialog), 10).unwrap();
         assert_eq!(SendMessageW(categories, LB_GETCOUNT, None, None).0, 7);
+        let theme = GetDlgItem(Some(dialog), 109).expect("theme preference");
+        let reset = GetDlgItem(Some(dialog), 107).expect("restore general defaults");
+        assert_eq!(SendMessageW(theme, CB_GETCOUNT, None, None).0, 3);
+        assert!(rect(theme).bottom < rect(reset).top);
+        SendMessageW(theme, CB_SETCURSEL, Some(WPARAM(2)), None);
+        SendMessageW(reset, BM_CLICK, None, None);
+        assert_eq!(SendMessageW(theme, CB_GETCURSEL, None, None).0, 0);
         SendMessageW(categories, LB_SETCURSEL, Some(WPARAM(1)), None);
         SendMessageW(
             dialog,

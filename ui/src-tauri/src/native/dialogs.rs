@@ -64,6 +64,7 @@ pub(super) const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("Ctrl+P", "打开设置"),
     ("Ctrl+Q", "退出程序"),
     ("Alt+← / Alt+→ / Alt+↑", "后退、前进、上一级目录"),
+    ("Backspace", "在浏览列表中返回上一级目录"),
     ("Alt+P", "切换右侧详情与预览窗格"),
     ("Ctrl+Shift+6 / 4 / 3 / 2", "切换详情、小、中、大图标视图"),
     ("Ctrl+数字键盘加号", "自动适应详情列宽"),
@@ -80,7 +81,7 @@ pub(super) const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("F2", "重命名在线文件"),
     ("Delete / Shift+Delete", "移入回收站 / 永久删除"),
     ("Alt+Enter", "查看 Windows 文件属性"),
-    ("Shift+F10", "打开上下文右键菜单"),
+    ("菜单键 / Shift+F10", "打开列表上下文菜单"),
 ];
 
 pub(super) const SYNTAX_ROWS: &[(&str, &str)] = &[
@@ -574,6 +575,8 @@ impl Desktop {
                             s.request.names_only,
                             s.request.options.case_sensitive,
                             s.request.options.mode,
+                            s.request.options.online_only,
+                            s.request.options.include_history,
                         )),
                     ),
                 };
@@ -616,6 +619,18 @@ impl Desktop {
                 (files::MATCH_REGEX, search),
                 (files::MATCH_WORD, search),
                 (files::EXPORT, search),
+                (files::ONLINE, search),
+                (files::HISTORY, search),
+                (files::QUICK_FILTER, file),
+                (files::CANCEL_EXPORT, self.exporting.active()),
+                (library::CANCEL_OPERATION, self.file_operation_active()),
+                (
+                    images::REBUILD_THUMBNAIL,
+                    file && self
+                        .single()
+                        .and_then(|i| self.record(i))
+                        .is_some_and(|r| r.online && r.row.kind != "folder"),
+                ),
                 (files::BOOKMARK, search),
                 (files::COLUMNS, file),
                 (files::SORT, file),
@@ -647,18 +662,23 @@ impl Desktop {
                 (files::SMALL, view == FileView::Small),
                 (files::MEDIUM, view == FileView::Medium),
                 (files::LARGE, view == FileView::Large),
+                (files::MATCH_PATH, options.is_some_and(|(names, ..)| !names)),
+                (files::MATCH_CASE, options.is_some_and(|(_, case, ..)| case)),
                 (
-                    files::MATCH_PATH,
-                    options.is_some_and(|(names, _, _)| !names),
+                    files::ONLINE,
+                    options.is_some_and(|(_, _, _, online, _)| online),
                 ),
-                (files::MATCH_CASE, options.is_some_and(|(_, case, _)| case)),
+                (
+                    files::HISTORY,
+                    options.is_some_and(|(_, _, _, _, history)| history),
+                ),
                 (
                     files::MATCH_REGEX,
-                    options.is_some_and(|(_, _, mode)| mode == MatchMode::Regex),
+                    options.is_some_and(|(_, _, mode, ..)| mode == MatchMode::Regex),
                 ),
                 (
                     files::MATCH_WORD,
-                    options.is_some_and(|(_, _, mode)| mode == MatchMode::WholeWord),
+                    options.is_some_and(|(_, _, mode, ..)| mode == MatchMode::WholeWord),
                 ),
             ] {
                 CheckMenuItem(

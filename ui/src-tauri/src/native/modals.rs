@@ -1,6 +1,6 @@
 use super::{controls::*, dialogs, theme::*, *};
 use crate::{
-    preferences::{Category, FilterPreset, Preferences},
+    preferences::{Category, FilterPreset, Preferences, ThemeMode},
     visuals,
 };
 use anyhow::{Context, Result, ensure};
@@ -22,7 +22,14 @@ const S_GEN_FILTER: usize = 103;
 const S_GEN_STATUS: usize = 104;
 const S_GEN_PREVIEW: usize = 105;
 const S_GEN_VIEW: usize = 106;
+const S_GEN_NATIVE_MENU: usize = 108;
 const S_GEN_RESET: usize = 107;
+const S_GEN_THEME: usize = 109;
+const THEMES: [(ThemeMode, &str); 3] = [
+    (ThemeMode::System, "跟随系统"),
+    (ThemeMode::Light, "浅色"),
+    (ThemeMode::Dark, "深色"),
+];
 
 const S_CAT_LIST: usize = 110;
 const S_CAT_ADD: usize = 111;
@@ -114,6 +121,7 @@ pub(super) struct SettingsInit {
     pub initial_page: usize,
 }
 
+#[derive(Default)]
 pub(super) struct SettingsOutcome {
     pub prefs_changed: bool,
     pub auto_changed: bool,
@@ -238,6 +246,16 @@ fn lv_selected(list: HWND) -> Option<usize> {
 // 1. Unified Multi-Page Settings Dialog (shared draft + atomic validation)
 // ---------------------------------------------------------------------------
 
+const SETTINGS_SAVED: u32 = WM_APP + 61;
+
+#[derive(Default)]
+struct SettingsWrite {
+    automatic: Option<bool>,
+    limit: Option<Option<u64>>,
+    types: Option<ThumbnailTypes>,
+    error: Option<String>,
+}
+
 struct SettingsDialog<'a> {
     app: &'a Desktop,
     original_prefs: Preferences,
@@ -256,7 +274,9 @@ struct SettingsDialog<'a> {
     title_font: HFONT,
     nav_width: i32,
     footer_top: i32,
+    colors: Cell<Option<(Appearance, Palette)>>,
     outcome: Option<SettingsOutcome>,
+    saving: Option<Receiver<SettingsWrite>>,
 }
 
 impl Desktop {
@@ -281,7 +301,9 @@ impl Desktop {
             title_font: HFONT::default(),
             nav_width: 0,
             footer_top: 0,
+            colors: Cell::default(),
             outcome: None,
+            saving: None,
         };
         let template = blank_template();
         let Ok(hinstance) = instance() else {
@@ -325,7 +347,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
                     let mut client = RECT::default();
                     let dc = BeginPaint(hwnd, &mut ps);
                     let _ = GetClientRect(hwnd, &mut client);
-                    let p = LIGHT;
+                    let p = dlg.app.theme.borrow().palette;
                     fill_solid(
                         dc,
                         RECT {
@@ -377,13 +399,28 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
                 }
                 0
             }
-            WM_CTLCOLORSTATIC => {
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsDialog<'_>;
+                if let Some(dlg) = ptr.as_ref() {
+                    dlg.app.apply_theme();
+                    apply_settings_theme(hwnd, dlg);
+                }
+                0
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT => {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsDialog<'_>;
                 if !ptr.is_null() {
                     let dlg = &*ptr;
                     let dc = windows::Win32::Graphics::Gdi::HDC(w.0 as *mut _);
                     let theme = dlg.app.theme.borrow();
+                    if theme.appearance == Appearance::HighContrast {
+                        return 0;
+                    }
                     SetTextColor(dc, theme.palette.text);
+                    if message == WM_CTLCOLOREDIT {
+                        SetBkColor(dc, theme.palette.input_bg);
+                        return theme.input_brush.0 as isize;
+                    }
                     SetBkColor(dc, theme.palette.content_bg);
                     return theme.content_brush.0 as isize;
                 }
@@ -398,7 +435,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
                     if let Some(&label) = SETTINGS_PAGES.get(index) {
                         let dpi = GetDpiForWindow(hwnd).max(96) as i32;
                         let px = |n: i32| n * dpi / 96;
-                        let p = LIGHT;
+                        let p = dlg.app.theme.borrow().palette;
                         let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
                         fill_solid(dis.hDC, dis.rcItem, p.tab_strip_bg);
                         if selected {
@@ -456,12 +493,52 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
                 }
                 0
             }
+            WM_CLOSE => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsDialog<'_>;
+                isize::from(!ptr.is_null() && (*ptr).saving.is_some())
+            }
+            SETTINGS_SAVED => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsDialog<'_>;
+                if ptr.is_null() {
+                    return 0;
+                }
+                let dlg = &mut *ptr;
+                let Some(saved) = dlg.saving.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+                    return 1;
+                };
+                dlg.saving = None;
+                let outcome = dlg.outcome.get_or_insert_default();
+                if let Some(enabled) = saved.automatic {
+                    dlg.auto_initial = Ok(enabled);
+                    outcome.auto_changed = true;
+                }
+                if let Some(cache) = &mut dlg.cache_draft {
+                    if let Some(limit) = saved.limit {
+                        cache.initial_limit_bytes = limit;
+                        outcome.cache_changed = true;
+                    }
+                    if let Some(types) = saved.types {
+                        cache.initial_types = types;
+                        outcome.cache_changed = true;
+                    }
+                }
+                settings_busy(hwnd, false);
+                if let Some(error) = saved.error {
+                    info(hwnd, "设置未全部保存（草稿已保留）", &error);
+                } else {
+                    let _ = EndDialog(hwnd, 1);
+                }
+                1
+            }
             WM_COMMAND => {
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsDialog<'_>;
                 if ptr.is_null() {
                     return 0;
                 }
                 let dlg = &mut *ptr;
+                if dlg.saving.is_some() {
+                    return 1;
+                }
                 let id = w.0 & 0xffff;
                 let event = w.0 >> 16;
                 if id == SETTINGS_NAV_ID && event == LBN_SELCHANGE as usize {
@@ -706,7 +783,7 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
                 rw,
                 px(24),
             )?;
-            y += px(30);
+            y += px(28);
             Ok(h)
         };
         let p0 = &mut dlg.pages[0];
@@ -714,6 +791,10 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
         p0.push(add_chk(S_GEN_ONLINE_ONLY, "新搜索默认仅显示在线分区")?);
         p0.push(add_chk(S_GEN_HISTORY, "新搜索默认包含历史记录")?);
         p0.push(add_chk(S_GEN_STATUS, "显示底部状态栏")?);
+        p0.push(add_chk(
+            S_GEN_NATIVE_MENU,
+            "在线文件直接弹出 Windows 原生右键菜单",
+        )?);
         p0.push(add_chk(
             S_GEN_PREVIEW,
             "新标签页默认显示右侧详情与预览窗格",
@@ -745,36 +826,42 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
         )?;
         send(flt_cb, CB_SETITEMHEIGHT, usize::MAX, px(22) as isize);
         p0.push(flt_cb);
-        y += px(36);
-        p0.push(make_ctrl(
-            hwnd,
-            0,
-            w!("STATIC"),
-            "新标签页默认视图布局",
-            0,
-            font,
-            rx,
-            y + px(4),
-            px(168),
-            px(22),
-        )?);
-        let view_cb = make_ctrl(
-            hwnd,
-            S_GEN_VIEW,
-            w!("COMBOBOX"),
-            "",
-            WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0,
-            font,
-            rx + px(174),
-            y,
-            rw - px(174),
-            px(160),
-        )?;
-        send(view_cb, CB_SETITEMHEIGHT, usize::MAX, px(22) as isize);
         let layout_names: Vec<String> = dialogs::LAYOUTS.iter().map(|(_, s)| (*s).into()).collect();
-        combo_fill(view_cb, &layout_names, 0);
-        p0.push(view_cb);
-        y += px(48);
+        let theme_names = THEMES.iter().map(|(_, s)| (*s).into()).collect();
+        for (id, label, options) in [
+            (S_GEN_VIEW, "新标签页默认视图布局", layout_names),
+            (S_GEN_THEME, "界面主题", theme_names),
+        ] {
+            y += px(36);
+            p0.push(make_ctrl(
+                hwnd,
+                0,
+                w!("STATIC"),
+                label,
+                0,
+                font,
+                rx,
+                y + px(4),
+                px(168),
+                px(22),
+            )?);
+            let combo = make_ctrl(
+                hwnd,
+                id,
+                w!("COMBOBOX"),
+                "",
+                WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0,
+                font,
+                rx + px(174),
+                y,
+                rw - px(174),
+                px(160),
+            )?;
+            send(combo, CB_SETITEMHEIGHT, usize::MAX, px(22) as isize);
+            combo_fill(combo, &options, 0);
+            p0.push(combo);
+        }
+        y += px(40);
         p0.push(make_ctrl(
             hwnd,
             S_GEN_RESET,
@@ -810,7 +897,6 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
             0,
             (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
         );
-        apply_explorer_theme(list);
         lv_insert_col(list, 0, "分类名称", px(120));
         lv_insert_col(list, 1, "扩展名", rw - px(142));
         let by = top_y + list_h + px(12);
@@ -887,7 +973,6 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
             0,
             (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
         );
-        apply_explorer_theme(list);
         lv_insert_col(list, 0, "预设名称", px(150));
         lv_insert_col(list, 1, "筛选条件摘要", rw - px(172));
         let by = top_y + list_h + px(12);
@@ -952,7 +1037,6 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
             0,
             (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
         );
-        apply_explorer_theme(list);
         lv_insert_col(list, 0, "快捷键", px(190));
         lv_insert_col(list, 1, "功能说明", rw - px(214));
         for (i, &(k, desc)) in dialogs::SHORTCUT_ROWS.iter().enumerate() {
@@ -1235,7 +1319,35 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
     refresh_category_list(hwnd, dlg);
     refresh_preset_list(hwnd, dlg);
     switch_settings_page(dlg, dlg.active_page);
+    apply_settings_theme(hwnd, dlg);
     Ok(())
+}
+
+fn apply_settings_theme(hwnd: HWND, dlg: &SettingsDialog<'_>) {
+    let (appearance, p) = {
+        let theme = dlg.app.theme.borrow();
+        (theme.appearance, theme.palette)
+    };
+    if dlg.colors.replace(Some((appearance, p))) == Some((appearance, p)) {
+        return;
+    }
+    apply_dwm_chrome(
+        hwnd,
+        (appearance != Appearance::HighContrast).then_some(p.tab_strip_bg),
+        appearance == Appearance::Dark,
+    );
+    // SAFETY: Iterate the settings dialog's live children and query their control IDs.
+    unsafe {
+        let mut child = GetWindow(hwnd, GW_CHILD);
+        while let Ok(control) = child {
+            match GetDlgCtrlID(control) as usize {
+                S_CAT_LIST | S_KEY_LIST | S_PRE_LIST => apply_list_theme(control, appearance, p),
+                _ => apply_control_theme(control, appearance),
+            }
+            child = GetWindow(control, GW_HWNDNEXT);
+        }
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
 }
 
 fn switch_settings_page(dlg: &mut SettingsDialog<'_>, page: usize) {
@@ -1276,6 +1388,7 @@ fn load_general_controls(hwnd: HWND, dlg: &mut SettingsDialog<'_>) {
             (S_GEN_ONLINE_ONLY, dlg.draft_prefs.search_online_only),
             (S_GEN_HISTORY, dlg.draft_prefs.search_include_history),
             (S_GEN_STATUS, dlg.draft_prefs.show_status_bar),
+            (S_GEN_NATIVE_MENU, dlg.draft_prefs.native_context_menu),
             (S_GEN_PREVIEW, dlg.draft_prefs.default_preview),
         ] {
             if let Ok(h) = GetDlgItem(Some(hwnd), id as i32) {
@@ -1286,6 +1399,13 @@ fn load_general_controls(hwnd: HWND, dlg: &mut SettingsDialog<'_>) {
             let idx = dialogs::LAYOUTS
                 .iter()
                 .position(|(v, _)| v == &dlg.draft_prefs.default_view)
+                .unwrap_or(0);
+            send(cb, CB_SETCURSEL, idx, 0);
+        }
+        if let Ok(cb) = GetDlgItem(Some(hwnd), S_GEN_THEME as i32) {
+            let idx = THEMES
+                .iter()
+                .position(|(mode, _)| *mode == dlg.draft_prefs.theme)
                 .unwrap_or(0);
             send(cb, CB_SETCURSEL, idx, 0);
         }
@@ -1461,6 +1581,9 @@ fn sync_settings_from_controls(hwnd: HWND, dlg: &mut SettingsDialog<'_>) {
         if let Ok(h) = GetDlgItem(Some(hwnd), S_GEN_STATUS as i32) {
             dlg.draft_prefs.show_status_bar = checked(h);
         }
+        if let Ok(h) = GetDlgItem(Some(hwnd), S_GEN_NATIVE_MENU as i32) {
+            dlg.draft_prefs.native_context_menu = checked(h);
+        }
         if let Ok(h) = GetDlgItem(Some(hwnd), S_GEN_PREVIEW as i32) {
             dlg.draft_prefs.default_preview = checked(h);
         }
@@ -1475,6 +1598,11 @@ fn sync_settings_from_controls(hwnd: HWND, dlg: &mut SettingsDialog<'_>) {
             if let Some((v, _)) = dialogs::LAYOUTS.get(idx) {
                 dlg.draft_prefs.default_view = v.clone();
             }
+        }
+        if let Ok(cb) = GetDlgItem(Some(hwnd), S_GEN_THEME as i32)
+            && let Some(&(mode, _)) = THEMES.get(send(cb, CB_GETCURSEL, 0, 0) as usize)
+        {
+            dlg.draft_prefs.theme = mode;
         }
         if dlg.auto_draft.is_some()
             && let Ok(h) = GetDlgItem(Some(hwnd), S_SYNC_AUTO as i32)
@@ -1530,24 +1658,42 @@ fn parse_cache_commit(cache: &CacheDraft) -> Result<(Option<u64>, ThumbnailTypes
     Ok((limit, types))
 }
 
+fn settings_busy(hwnd: HWND, busy: bool) {
+    set_text(
+        hwnd,
+        if busy {
+            "正在保存设置…"
+        } else {
+            "设置 · StashFinder"
+        },
+    );
+    for id in [IDOK, IDCANCEL] {
+        // SAFETY: These buttons belong to the live settings dialog.
+        if let Ok(button) = unsafe { GetDlgItem(Some(hwnd), id.0) } {
+            enable(button, !busy);
+        }
+    }
+    enable(hwnd, !busy);
+}
+
 fn commit_settings_draft(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> bool {
     let prefs_dirty = dlg.draft_prefs != dlg.original_prefs;
     let auto_dirty = match (&dlg.auto_initial, dlg.auto_draft) {
         (Ok(old), Some(new)) if *old != new => Some(new),
         _ => None,
     };
-    let parsed_cache = match &dlg.cache_draft {
+    let (limit_change, types_change) = match &dlg.cache_draft {
         Some(draft) => match parse_cache_commit(draft) {
-            Ok((limit, types)) => {
-                let dirty = limit != draft.initial_limit_bytes || types != draft.initial_types;
-                dirty.then_some((limit, types, draft.initial_limit_bytes))
-            }
+            Ok((limit, types)) => (
+                (limit != draft.initial_limit_bytes).then_some(limit),
+                (types != draft.initial_types).then_some(types),
+            ),
             Err(e) => {
                 info(hwnd, "图片缓存设置无效", &format!("{e:#}"));
                 return false;
             }
         },
-        None => None,
+        None => (None, None),
     };
 
     if auto_dirty == Some(false)
@@ -1560,7 +1706,6 @@ fn commit_settings_draft(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> bool {
         return false;
     }
 
-    let mut prefs_changed = false;
     if prefs_dirty {
         match preferences::write(&dlg.app.config_path, &dlg.draft_prefs)
             .and_then(|_| preferences::read(&dlg.app.config_path))
@@ -1569,7 +1714,9 @@ fn commit_settings_draft(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> bool {
                 *dlg.app.preferences.borrow_mut() = saved.clone();
                 dlg.original_prefs = saved.clone();
                 dlg.draft_prefs = saved;
-                prefs_changed = true;
+                dlg.outcome.get_or_insert_default().prefs_changed = true;
+                dlg.app.apply_theme();
+                apply_settings_theme(hwnd, dlg);
             }
             Err(e) => {
                 info(hwnd, "偏好设置未保存（草稿已保留）", &format!("{e:#}"));
@@ -1578,54 +1725,55 @@ fn commit_settings_draft(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> bool {
         }
     }
 
-    let mut auto_changed = false;
-    if let Some(enabled) = auto_dirty {
-        let res = dlg
-            .app
-            .runtime
-            .block_on(library::accepted(Action::AutoUpdate { enabled }));
-        match res {
-            Ok(()) => {
-                dlg.auto_initial = Ok(enabled);
-                auto_changed = true;
-            }
-            Err(e) => {
-                info(hwnd, "自动更新设置未保存（草稿已保留）", &format!("{e:#}"));
-                return false;
-            }
-        }
+    if auto_dirty.is_none() && limit_change.is_none() && types_change.is_none() {
+        return true;
     }
-
-    let mut cache_changed = false;
-    if let Some((limit, types, prev_limit)) = parsed_cache {
-        let visuals = dlg.app.visuals.clone();
-        let paths = dlg.app.visual_paths();
-        let res = dlg.app.runtime.block_on(async move {
-            if prev_limit != limit {
+    let (tx, rx) = std::sync::mpsc::channel();
+    dlg.saving = Some(rx);
+    settings_busy(hwnd, true);
+    let target = hwnd.0 as usize;
+    let visuals = dlg.app.visuals.clone();
+    let paths = dlg.app.visual_paths();
+    dlg.app.runtime.spawn(async move {
+        let mut saved = SettingsWrite::default();
+        let result: Result<()> = async {
+            if let Some(enabled) = auto_dirty {
+                library::accepted(Action::AutoUpdate { enabled })
+                    .await
+                    .context("保存自动更新设置失败")?;
+                saved.automatic = Some(enabled);
+            }
+            if let Some(limit) = limit_change {
                 visuals::cache_limit(&visuals, paths.clone(), limit, |_| {})
                     .await
-                    .map_err(anyhow::Error::msg)?;
+                    .map_err(anyhow::Error::msg)
+                    .context("保存缓存限额失败")?;
+                saved.limit = Some(limit);
             }
-            visuals::thumbnail_types(&visuals, paths, types)
-                .await
-                .map_err(anyhow::Error::msg)
-        });
-        match res {
-            Ok(_) => cache_changed = true,
-            Err(e) => {
-                info(hwnd, "图片缓存设置未保存（草稿已保留）", &format!("{e:#}"));
-                return false;
+            if let Some(types) = types_change {
+                visuals::thumbnail_types(&visuals, paths, types.clone())
+                    .await
+                    .map_err(anyhow::Error::msg)
+                    .context("保存缩略图类型失败")?;
+                saved.types = Some(types);
             }
+            Ok(())
         }
-    }
-
-    dlg.outcome = Some(SettingsOutcome {
-        prefs_changed,
-        auto_changed,
-        cache_changed,
-        exit_requested: false,
+        .await;
+        saved.error = result.err().map(|e| format!("{e:#}"));
+        if tx.send(saved).is_ok() {
+            // SAFETY: The message contains no pointers. Only the dialog's own receiver holds the result.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(target as *mut _)),
+                    SETTINGS_SAVED,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
     });
-    true
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -2452,6 +2600,375 @@ fn parse_filter_modal(
 // ---------------------------------------------------------------------------
 // 3. Scrollable Reference Dialog (Search Syntax & Shortcuts)
 // ---------------------------------------------------------------------------
+
+const ACT_SUMMARY: usize = 400;
+const ACT_DETAILS: usize = 401;
+const ACT_PREV: usize = 402;
+const ACT_NEXT: usize = 403;
+const ACT_COPY: usize = 404;
+const ACT_REFRESH: usize = 405;
+const ACT_PAUSE: usize = 406;
+const ACT_RESUME: usize = 407;
+const ACT_CANCEL: usize = 408;
+const ACT_LOG: usize = 409;
+
+enum Activity {
+    Report {
+        page: crate::file_operations::ReportPage,
+        offsets: Vec<usize>,
+    },
+    Batch {
+        show_log: bool,
+    },
+}
+
+pub(super) fn open_operation_report_modal(app: &Desktop) {
+    match crate::file_operations::report(&app.operation, None, 0) {
+        Ok(Some(page)) => open_activity_modal(
+            app,
+            Activity::Report {
+                page,
+                offsets: vec![0],
+            },
+        ),
+        Ok(None) => info(app.hwnd, "文件操作结果", "暂无操作结果。"),
+        Err(e) => info(app.hwnd, "文件操作结果", &e),
+    }
+}
+
+pub(super) fn open_batch_progress_modal(app: &Desktop) {
+    open_activity_modal(app, Activity::Batch { show_log: false });
+}
+
+struct ActivityDialog<'a> {
+    app: &'a Desktop,
+    activity: Activity,
+    font: HFONT,
+}
+
+fn open_activity_modal(app: &Desktop, activity: Activity) {
+    let mut dlg = ActivityDialog {
+        app,
+        activity,
+        font: HFONT::default(),
+    };
+    let template = blank_template();
+    // SAFETY: The dialog and its font live through the synchronous modal loop.
+    unsafe {
+        if DialogBoxIndirectParamW(
+            instance().ok(),
+            &template.0,
+            Some(app.hwnd),
+            Some(activity_proc),
+            LPARAM((&raw mut dlg) as isize),
+        ) == -1
+        {
+            info(app.hwnd, "任务详情", "无法打开详情窗口。");
+        }
+        if !dlg.font.is_invalid() {
+            let _ = DeleteObject(dlg.font.into());
+        }
+    }
+}
+
+fn report_cells(row: &stashfinder_core::file_operations::ItemOutcome) -> [&str; 3] {
+    use stashfinder_core::file_operations::OutcomeState;
+    let state = match row.state {
+        OutcomeState::Completed => "已完成",
+        OutcomeState::Failed => "失败",
+        OutcomeState::Skipped => "已跳过",
+        OutcomeState::NotRun => "未执行",
+    };
+    [
+        state,
+        &row.source,
+        row.error
+            .as_deref()
+            .or(row.destination.as_deref())
+            .or(row.note.as_deref())
+            .unwrap_or("—"),
+    ]
+}
+
+impl ActivityDialog<'_> {
+    fn init(&mut self, hwnd: HWND) -> Result<()> {
+        let report = matches!(self.activity, Activity::Report { .. });
+        let title = if report {
+            "文件操作结果"
+        } else {
+            "缩略图与文件分析进度"
+        };
+        set_text(hwnd, title);
+        let (dpi, _, _) = size_and_center_dialog(hwnd, 700, 400);
+        let px = |n: i32| n * dpi as i32 / 96;
+        self.font = create_message_font(dpi);
+        let control = |id, class, label, style, x, y, width, height| {
+            make_ctrl(
+                hwnd,
+                id,
+                class,
+                label,
+                style,
+                self.font,
+                px(x),
+                px(y),
+                px(width),
+                px(height),
+            )
+        };
+        control(
+            ACT_SUMMARY,
+            w!("STATIC"),
+            "",
+            windows::Win32::System::SystemServices::SS_NOPREFIX.0,
+            16,
+            12,
+            668,
+            52,
+        )?;
+        let buttons: &[(usize, &str)] = if report {
+            let list = control(
+                ACT_DETAILS,
+                WC_LISTVIEWW,
+                "逐项结果",
+                WS_TABSTOP.0 | WS_BORDER.0 | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                16,
+                68,
+                668,
+                272,
+            )?;
+            apply_explorer_theme(list);
+            send(
+                list,
+                LVM_SETEXTENDEDLISTVIEWSTYLE,
+                0,
+                (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
+            );
+            for (i, (title, width)) in [("状态", 82), ("来源", 260), ("说明或目标", 300)]
+                .into_iter()
+                .enumerate()
+            {
+                lv_insert_col(list, i, title, px(width));
+            }
+            &[
+                (ACT_PREV, "上一页"),
+                (ACT_NEXT, "下一页"),
+                (ACT_COPY, "复制所选"),
+            ]
+        } else {
+            control(
+                ACT_DETAILS,
+                w!("EDIT"),
+                "",
+                WS_TABSTOP.0
+                    | WS_BORDER.0
+                    | WS_VSCROLL.0
+                    | ES_MULTILINE as u32
+                    | ES_READONLY as u32
+                    | ES_AUTOVSCROLL as u32,
+                16,
+                68,
+                668,
+                272,
+            )?;
+            &[
+                (ACT_REFRESH, "刷新"),
+                (ACT_PAUSE, "暂停"),
+                (ACT_RESUME, "继续"),
+                (ACT_CANCEL, "取消任务"),
+                (ACT_LOG, "查看日志"),
+            ]
+        };
+        for (i, &(id, label)) in buttons.iter().enumerate() {
+            control(
+                id,
+                w!("BUTTON"),
+                label,
+                WS_TABSTOP.0,
+                16 + 94 * i as i32,
+                356,
+                88,
+                28,
+            )?;
+        }
+        control(
+            IDCANCEL.0 as usize,
+            w!("BUTTON"),
+            "关闭",
+            WS_TABSTOP.0,
+            596,
+            356,
+            88,
+            28,
+        )?;
+        self.refresh(hwnd)
+    }
+    fn refresh(&self, hwnd: HWND) -> Result<()> {
+        use visuals::batch::{self, BatchState};
+        // SAFETY: All IDs refer to child controls created in init.
+        let ctrl = |id| unsafe { GetDlgItem(Some(hwnd), id as i32) };
+        let details = ctrl(ACT_DETAILS)?;
+        let summary = ctrl(ACT_SUMMARY)?;
+        match &self.activity {
+            Activity::Report { page, offsets } => {
+                set_text(
+                    summary,
+                    &format!(
+                        "已完成 {} / {} 项 · 第 {} 页",
+                        page.completed,
+                        page.total,
+                        offsets.len()
+                    ),
+                );
+                send(details, LVM_DELETEALLITEMS, 0, 0);
+                for (i, row) in page.rows.iter().enumerate() {
+                    lv_add_row(details, i, &report_cells(row));
+                }
+                enable(ctrl(ACT_PREV)?, offsets.len() > 1);
+                enable(ctrl(ACT_NEXT)?, page.next.is_some());
+                enable(ctrl(ACT_COPY)?, false);
+            }
+            Activity::Batch { show_log } => {
+                let job = batch::status(&self.app.visuals);
+                let state = job.as_ref().map(|job| job.state);
+                enable(
+                    ctrl(ACT_PAUSE)?,
+                    matches!(
+                        state,
+                        Some(
+                            BatchState::Running | BatchState::Offline | BatchState::WaitingForIndex
+                        )
+                    ),
+                );
+                enable(
+                    ctrl(ACT_RESUME)?,
+                    matches!(
+                        state,
+                        Some(BatchState::Paused | BatchState::Quota | BatchState::Full)
+                    ),
+                );
+                enable(
+                    ctrl(ACT_CANCEL)?,
+                    state.is_some_and(|s| !s.finished() && s != BatchState::Cancelling),
+                );
+                let mut lines = Vec::new();
+                if let Some(job) = job {
+                    let mut stats = format!(
+                        "{}\r\n已保存 {} · 跳过 {} · 不支持 {} · 失败 {}",
+                        images::batch_status(&job),
+                        job.saved,
+                        job.skipped,
+                        job.unsupported,
+                        job.failed
+                    );
+                    if job.analysing {
+                        stats.push_str(&format!(
+                            " · 视频 {} · 其他 {} · 未识别 {}",
+                            job.videos, job.other, job.unknown
+                        ));
+                    }
+                    set_text(summary, &stats);
+                    lines.push(format!("分区：{}", job.partition_id));
+                    lines.extend(job.error);
+                } else {
+                    set_text(summary, "暂无文件分析或缩略图任务。");
+                }
+                if *show_log {
+                    match std::fs::read_to_string(self.app.local_path.join("thumbnail-jobs.log")) {
+                        Ok(log) => {
+                            let tail: Vec<_> = log.lines().rev().take(18).collect();
+                            lines.extend(tail.into_iter().rev().map(str::to_owned));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            lines.push("暂无错误日志。".into())
+                        }
+                        Err(e) => lines.push(format!("读取日志失败：{e}")),
+                    }
+                }
+                set_text(details, &lines.join("\r\n"));
+            }
+        }
+        Ok(())
+    }
+    fn command(&mut self, hwnd: HWND, id: usize) -> Result<()> {
+        use visuals::batch::{self, BatchAction};
+        match &mut self.activity {
+            Activity::Report { page, offsets } => {
+                if id == ACT_COPY {
+                    // SAFETY: The live list belongs to this dialog.
+                    let list = unsafe { GetDlgItem(Some(hwnd), ACT_DETAILS as i32)? };
+                    if let Some(row) = lv_selected(list).and_then(|i| page.rows.get(i)) {
+                        let text: Vec<_> = report_cells(row).join("\t").encode_utf16().collect();
+                        stashfinder_windows::shell::copy_text(&text, hwnd.0 as usize)?;
+                    }
+                    return Ok(());
+                }
+                let offset = match id {
+                    ACT_NEXT if page.next.is_some() => page.next.unwrap(),
+                    ACT_PREV if offsets.len() > 1 => offsets[offsets.len() - 2],
+                    _ => return Ok(()),
+                };
+                *page = crate::file_operations::report(&self.app.operation, Some(page.id), offset)
+                    .map_err(anyhow::Error::msg)?
+                    .context("操作结果已过期")?;
+                if id == ACT_NEXT {
+                    offsets.push(offset);
+                } else {
+                    offsets.pop();
+                }
+            }
+            Activity::Batch { show_log } => match id {
+                ACT_REFRESH => {}
+                ACT_LOG => *show_log = true,
+                ACT_PAUSE => batch::control(&self.app.visuals, BatchAction::Pause),
+                ACT_RESUME => batch::control(&self.app.visuals, BatchAction::Resume),
+                ACT_CANCEL => batch::control(&self.app.visuals, BatchAction::Cancel),
+                _ => return Ok(()),
+            },
+        }
+        self.refresh(hwnd)
+    }
+}
+
+unsafe extern "system" fn activity_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> isize {
+    // SAFETY: The caller owns the dialog state until DialogBoxIndirectParamW returns.
+    unsafe {
+        match message {
+            WM_INITDIALOG => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, l.0);
+                if let Err(e) = (&mut *(l.0 as *mut ActivityDialog<'_>)).init(hwnd) {
+                    info(hwnd, "打开详情失败", &format!("{e:#}"));
+                    let _ = EndDialog(hwnd, 0);
+                }
+                1
+            }
+            WM_NOTIFY if w.0 == ACT_DETAILS => {
+                let hdr = &*(l.0 as *const NMHDR);
+                if hdr.code == LVN_ITEMCHANGED
+                    && let Ok(copy) = GetDlgItem(Some(hwnd), ACT_COPY as i32)
+                {
+                    enable(copy, lv_selected(hdr.hwndFrom).is_some());
+                }
+                0
+            }
+            WM_COMMAND => {
+                let id = w.0 & 0xffff;
+                if id == IDCANCEL.0 as usize {
+                    let _ = EndDialog(hwnd, 0);
+                } else if (ACT_PREV..=ACT_LOG).contains(&id) {
+                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ActivityDialog<'_>;
+                    if !ptr.is_null()
+                        && let Err(e) = (*ptr).command(hwnd, id)
+                    {
+                        info(hwnd, "操作失败", &format!("{e:#}"));
+                    }
+                }
+                1
+            }
+            _ => 0,
+        }
+    }
+}
 
 struct ReferenceModal<'a> {
     title: &'a str,

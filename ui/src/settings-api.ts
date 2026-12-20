@@ -13,6 +13,8 @@ export type Preferences = {
   default_view?: FileView;
   default_preview?: boolean;
   show_status_bar?: boolean;
+  native_context_menu?: boolean;
+  theme?: "system" | "light" | "dark";
   categories?: Category[];
   filter_presets?: FilterPreset[];
   search_bookmarks?: SearchBookmark[];
@@ -28,6 +30,8 @@ export const defaultPreferences: Preferences = {
   default_view: "details",
   default_preview: false,
   show_status_bar: true,
+  native_context_menu: true,
+  theme: "system",
 };
 export type ServiceStatus = {
   version: number;

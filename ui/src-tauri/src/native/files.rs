@@ -65,7 +65,7 @@ pub(super) const EDIT_MENU: &[(usize, &str)] = &[
     (DELETE, "永久删除\tShift+Delete"),
     (PROPERTIES, "属性\tAlt+Enter"),
 ];
-const FILE_MENU: &[(usize, &str)] = &[
+pub(super) const FILE_MENU: &[(usize, &str)] = &[
     (OPEN, "打开"),
     (OPEN_WITH, "打开方式…"),
     (BROWSE_PARENT, "在新标签页浏览所在目录"),
@@ -78,7 +78,9 @@ const FILE_MENU: &[(usize, &str)] = &[
     (COPY_PATH, "复制路径"),
     (RENAME, "重命名"),
     (RECYCLE, "删除"),
+    (DELETE, "永久删除"),
     (PROPERTIES, "属性"),
+    (library::ANALYZE, "分析文件…"),
     (MORE, "更多…"),
 ];
 const FILE_COLUMNS: &[(SortField, &str, i32)] = &[
@@ -500,6 +502,7 @@ impl Desktop {
         }
         self.set_status_left(&status);
         self.changing.set(false);
+        self.sync_sort_header();
         self.update_preview();
         self.update_menu();
     }
@@ -649,7 +652,8 @@ impl Desktop {
             FIT_COLUMNS => self.fit_columns(),
             COLUMNS => self.columns_dialog(),
             SORT => self.sort_dialog(),
-            CONTEXT_MENU => self.files_context(),
+            CONTEXT_MENU => self.files_context(true),
+            MORE => self.more_context(),
             i if i >= CRUMB_FIRST => {
                 let place = {
                     let tabs = self.tabs.borrow();
@@ -680,26 +684,7 @@ impl Desktop {
             _ => {}
         }
     }
-    fn files_context(&self) {
-        let kind = match self.tabs.borrow().active().pane {
-            Page::Overview => 0,
-            Page::Tasks => 1,
-            _ => 2,
-        };
-        match kind {
-            0 => self.context_menu(library::ASSET_MENU, None),
-            1 => self.context_menu(library::TASK_MENU, None),
-            _ => {
-                let commands = FILE_MENU
-                    .iter()
-                    .copied()
-                    .filter(|(id, _)| *id == 0 || self.may_operate(*id))
-                    .collect::<Vec<_>>();
-                self.context_menu(&commands, None);
-            }
-        }
-    }
-    fn apply_columns(&self) {
+    pub(super) fn apply_columns(&self) {
         while send(self.list, LVM_DELETECOLUMN, 0, 0) != 0 {}
         let tabs = self.tabs.borrow();
         let column_sets = self.columns.borrow();
@@ -718,6 +703,7 @@ impl Desktop {
                 columns.order.len(),
                 columns.order.as_ptr() as isize,
             );
+            self.sync_sort_header();
             return;
         }
         let columns = if matches!(tabs.active().pane, Page::Tasks) {
@@ -734,7 +720,7 @@ impl Desktop {
         let column = LVCOLUMNW {
             mask: LVCF_TEXT | LVCF_WIDTH,
             pszText: PWSTR(label.as_ptr().cast_mut()),
-            cx: width,
+            cx: theme::scale_px(width, self.theme.borrow().dpi),
             ..Default::default()
         };
         send(
@@ -744,7 +730,7 @@ impl Desktop {
             (&raw const column) as isize,
         );
     }
-    fn set_view(&self, layout: FileView) {
+    pub(super) fn set_view(&self, layout: FileView) {
         let file = matches!(
             self.tabs.borrow().active().pane,
             Page::Browse(_) | Page::Search(_)
@@ -764,11 +750,14 @@ impl Desktop {
             send(self.list, LVM_SETVIEW, LV_VIEW_DETAILS as usize, 0);
         } else {
             send(self.list, LVM_SETVIEW, LV_VIEW_ICON as usize, 0);
+            let dpi = self.theme.borrow().dpi;
+            let width = theme::scale_px(size + 42, dpi);
+            let height = theme::scale_px(size + 32, dpi);
             send(
                 self.list,
                 LVM_SETICONSPACING,
                 0,
-                (((size + 32) << 16) | (size + 42)) as isize,
+                ((height << 16) | width) as isize,
             );
         }
     }
@@ -803,7 +792,8 @@ impl Desktop {
         let mut columns = self.columns.borrow_mut();
         let data = columns.active(search);
         for (i, &field) in data.visible.iter().enumerate() {
-            data.widths[field] = (send(self.list, LVM_GETCOLUMNWIDTH, i, 0) as i32).max(24);
+            let physical = send(self.list, LVM_GETCOLUMNWIDTH, i, 0) as i32;
+            data.widths[field] = theme::unscale_px(physical, self.theme.borrow().dpi).max(24);
         }
         send(
             self.list,
@@ -908,6 +898,97 @@ impl Desktop {
             self.sort_by(field, previous == field && !desc);
         }
     }
+    fn sync_sort_header(&self) {
+        let Some(search) = self.file_page() else {
+            return;
+        };
+        let header = HWND(send(self.list, LVM_GETHEADER, 0, 0) as *mut _);
+        let sets = self.columns.borrow();
+        let columns = if search { &sets.search } else { &sets.browse };
+        let (sort, descending) = self.sort_state();
+        for (index, &field) in columns.visible.iter().enumerate() {
+            let mut item = HDITEMW {
+                mask: HDI_FORMAT,
+                ..Default::default()
+            };
+            if send(header, HDM_GETITEMW, index, (&raw mut item) as isize) == 0 {
+                continue;
+            }
+            let old = item.fmt;
+            item.fmt.0 &= !(HDF_SORTUP.0 | HDF_SORTDOWN.0);
+            if FILE_COLUMNS[field].0 == sort {
+                item.fmt.0 |= if descending {
+                    HDF_SORTDOWN.0
+                } else {
+                    HDF_SORTUP.0
+                };
+            }
+            if old != item.fmt {
+                send(header, HDM_SETITEMW, index, (&raw const item) as isize);
+            }
+        }
+    }
+    fn header_menu(&self, search: bool) {
+        let visible = self.columns.borrow_mut().active(search).visible.clone();
+        // SAFETY: The popup owns copies of the labels and is destroyed after tracking returns.
+        let command = unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            for (i, (_, title, _)) in FILE_COLUMNS.iter().enumerate() {
+                if !search && [2, 9].contains(&i) {
+                    continue;
+                }
+                let mut flags = MF_STRING;
+                if visible.contains(&i) {
+                    flags |= MF_CHECKED;
+                }
+                if i == 0 {
+                    flags |= MF_GRAYED;
+                }
+                let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(*title));
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(menu, MF_STRING, FIT_COLUMNS, w!("自动调整所有列宽"));
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                None,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            cmd.0 as usize
+        };
+        if command == FIT_COLUMNS {
+            self.fit_columns();
+        } else if (2..=FILE_COLUMNS.len()).contains(&command) {
+            let field = command - 1;
+            let mut sets = self.columns.borrow_mut();
+            let columns = sets.active(search);
+            if let Some(index) = columns.visible.iter().position(|&i| i == field) {
+                columns.visible.remove(index);
+                columns.order.retain(|&i| i != index as i32);
+                for i in &mut columns.order {
+                    if *i > index as i32 {
+                        *i -= 1;
+                    }
+                }
+            } else {
+                columns.order.push(columns.visible.len() as i32);
+                columns.visible.push(field);
+            }
+            let result = sets.save();
+            drop(sets);
+            self.apply_columns();
+            self.present(false);
+            if let Err(e) = result {
+                self.status(&format!("无法保存列布局：{e:#}"));
+            }
+        }
+    }
     fn sort_by(&self, field: SortField, descending: bool) {
         let mut tabs = self.tabs.borrow_mut();
         match &mut tabs.active_mut().pane {
@@ -922,6 +1003,7 @@ impl Desktop {
             _ => return,
         }
         drop(tabs);
+        self.sync_sort_header();
         self.refresh_current();
     }
 
@@ -985,6 +1067,13 @@ impl Desktop {
             return self.tree_notify(hdr, l);
         }
         if hdr.hwndFrom != self.list {
+            if hdr.code == NM_RCLICK
+                && hdr.hwndFrom.0 as isize == send(self.list, LVM_GETHEADER, 0, 0)
+                && let Some(search) = self.file_page()
+            {
+                self.header_menu(search);
+                return Some(1);
+            }
             if hdr.hwndFrom.0 as isize == send(self.list, LVM_GETHEADER, 0, 0)
                 && [HDN_ENDTRACKW, HDN_ENDDRAG].contains(&hdr.code)
             {
@@ -1034,7 +1123,31 @@ impl Desktop {
                 }
                 LVN_BEGINDRAG => self.operate(DRAG),
                 NM_DBLCLK => self.operate(OPEN),
-                NM_RCLICK => self.files_context(),
+                NM_RCLICK => {
+                    if matches!(
+                        self.tabs.borrow().active().pane,
+                        Page::Browse(_) | Page::Search(_)
+                    ) {
+                        let mut hit = LVHITTESTINFO {
+                            pt: (*(l.0 as *const NMITEMACTIVATE)).ptAction,
+                            ..Default::default()
+                        };
+                        let index = send(self.list, LVM_SUBITEMHITTEST, 0, (&raw mut hit) as isize);
+                        if index < 0 {
+                            set_row_state(self.list, usize::MAX, false);
+                        } else if send(
+                            self.list,
+                            LVM_GETITEMSTATE,
+                            index as usize,
+                            LVIS_SELECTED.0 as isize,
+                        ) == 0
+                        {
+                            set_row_state(self.list, usize::MAX, false);
+                            set_row_state(self.list, index as usize, true);
+                        }
+                    }
+                    self.files_context(false);
+                }
                 NM_CUSTOMDRAW => return self.list_custom_draw(l),
                 _ => return None,
             }
@@ -1570,16 +1683,126 @@ impl Desktop {
                 drop(tabs);
                 if active && visual_changed {
                     app.present_in_place(initial);
+                    if initial {
+                        app.sync_tree_location();
+                    }
                 }
             },
         );
     }
 
+    pub(super) fn init_tree_icons(&self) {
+        use windows::Win32::{Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY, UI::Shell::*};
+        // SAFETY: Synthetic names and supplied attributes require no access to indexed volumes.
+        unsafe {
+            let side = GetSystemMetricsForDpi(SM_CXSMICON, self.theme.borrow().dpi);
+            let next = ImageList_Create(side, side, ILC_COLOR32 | ILC_MASK, 2, 0);
+            if next.is_invalid() {
+                return;
+            }
+            for name in [w!("C:\\"), w!("folder")] {
+                let mut icon = SHFILEINFOW::default();
+                if SHGetFileInfoW(
+                    name,
+                    FILE_ATTRIBUTE_DIRECTORY,
+                    Some(&mut icon),
+                    size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_USEFILEATTRIBUTES | SHGFI_ICON | SHGFI_SMALLICON,
+                ) == 0
+                {
+                    let _ = ImageList_Destroy(Some(next));
+                    return;
+                }
+                let index = ImageList_ReplaceIcon(next, -1, icon.hIcon);
+                let _ = DestroyIcon(icon.hIcon);
+                if index < 0 {
+                    let _ = ImageList_Destroy(Some(next));
+                    return;
+                }
+            }
+            send(self.tree, TVM_SETIMAGELIST, TVSIL_NORMAL as usize, next.0);
+            let previous = self.tree_icons.replace(next);
+            if !previous.is_invalid() {
+                let _ = ImageList_Destroy(Some(previous));
+            }
+        }
+    }
+    fn sync_tree_location(&self) {
+        self.tree_reveal_wait.set(None);
+        let (volume, ancestors) = {
+            let tabs = self.tabs.borrow();
+            let Page::Browse(b) = &tabs.active().pane else {
+                return;
+            };
+            let (Some(place), Some(directory)) = (b.location(), &b.directory) else {
+                return;
+            };
+            (
+                place.volume.clone(),
+                directory
+                    .ancestors
+                    .iter()
+                    .skip(1)
+                    .map(|a| a.entry.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut item = send(self.tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0);
+        let mut path = std::iter::once(None)
+            .chain(ancestors.into_iter().map(Some))
+            .peekable();
+        while let Some(entry) = path.next() {
+            let mut node = TVITEMW {
+                mask: TVIF_PARAM | TVIF_CHILDREN,
+                ..Default::default()
+            };
+            loop {
+                node.hItem = HTREEITEM(item);
+                if item == 0 || send(self.tree, TVM_GETITEMW, 0, (&raw mut node) as isize) == 0 {
+                    return;
+                }
+                if let Some(index) = (node.lParam.0 as usize).checked_sub(1)
+                    && self.tree_locations.borrow().get(index).is_some_and(|n| {
+                        n.place.volume.id == volume.id
+                            && n.place.volume.filesystem == volume.filesystem
+                            && n.place.parent == entry
+                    })
+                {
+                    break;
+                }
+                item = send(self.tree, TVM_GETNEXTITEM, TVGN_NEXT as usize, item);
+            }
+            if path.peek().is_none() {
+                let changing = self.changing.replace(true);
+                send(self.tree, TVM_SELECTITEM, TVGN_CARET as usize, item);
+                send(self.tree, TVM_ENSUREVISIBLE, 0, item);
+                self.changing.set(changing);
+                return;
+            }
+            let child = send(self.tree, TVM_GETNEXTITEM, TVGN_CHILD as usize, item);
+            if child == 0 {
+                if node.cChildren.0 != 0 {
+                    self.tree_reveal_wait.set(Some(item));
+                    self.load_tree_branch(
+                        item,
+                        Location {
+                            volume,
+                            parent: entry,
+                        },
+                    );
+                }
+                return;
+            }
+            send(self.tree, TVM_EXPAND, TVE_EXPAND.0 as usize, item);
+            item = child;
+        }
+    }
     fn rebuild_tree(&self) {
         self.tree_group.set(self.tree_group.get().wrapping_add(1));
         send(self.tree, TVM_DELETEITEM, 0, TVI_ROOT.0);
         self.tree_locations.borrow_mut().clear();
         self.tree_pending.borrow_mut().clear();
+        self.tree_reveal_wait.set(None);
         let browse = matches!(self.tabs.borrow().active().pane, Page::Browse(_));
         if !browse {
             return;
@@ -1596,8 +1819,9 @@ impl Desktop {
             })
             .collect::<Vec<_>>();
         for location in locations {
-            self.add_tree(TVI_ROOT, &location.volume.name.clone(), location);
+            self.add_tree(TVI_ROOT, &location.volume.name.clone(), location, None);
         }
+        self.sync_tree_location();
     }
     pub(super) fn rebuild_tree_on_refresh(&self) {
         let changing = self.changing.replace(true);
@@ -1605,11 +1829,20 @@ impl Desktop {
         self.changing.set(changing);
         self.update_preview();
     }
-    fn add_tree(&self, parent: HTREEITEM, name: &str, location: Location) {
+    fn add_tree(
+        &self,
+        parent: HTREEITEM,
+        name: &str,
+        location: Location,
+        reference: Option<stashfinder_core::file_operations::EntryRef>,
+    ) {
         let expand = self.tree_expanded(&location);
         let id = {
             let mut places = self.tree_locations.borrow_mut();
-            places.push(location.clone());
+            places.push(menus::TreeNode {
+                place: location.clone(),
+                reference,
+            });
             places.len() as isize
         };
         let name = HSTRING::from(name);
@@ -1618,7 +1851,9 @@ impl Desktop {
             hInsertAfter: TVI_LAST,
             Anonymous: TVINSERTSTRUCTW_0 {
                 item: TVITEMW {
-                    mask: TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN,
+                    mask: TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN | TVIF_IMAGE | TVIF_SELECTEDIMAGE,
+                    iImage: i32::from(parent != TVI_ROOT),
+                    iSelectedImage: i32::from(parent != TVI_ROOT),
                     pszText: PWSTR(name.as_ptr().cast_mut()),
                     lParam: LPARAM(id),
                     cChildren: TVITEMEXW_CHILDREN(1),
@@ -1636,6 +1871,10 @@ impl Desktop {
         matches!(&tabs.active().pane, Page::Browse(b) if b.expanded.contains(&place.tree_key()))
     }
     fn tree_notify(&self, hdr: &NMHDR, l: LPARAM) -> Option<isize> {
+        if hdr.code == NM_RCLICK && !self.changing.get() {
+            self.tree_context();
+            return Some(1);
+        }
         if self.changing.get() || ![TVN_SELCHANGEDW, TVN_ITEMEXPANDINGW].contains(&hdr.code) {
             return None;
         }
@@ -1644,7 +1883,7 @@ impl Desktop {
         let index = usize::try_from(note.itemNew.lParam.0)
             .ok()?
             .checked_sub(1)?;
-        let place = self.tree_locations.borrow().get(index).cloned()?;
+        let place = self.tree_locations.borrow().get(index)?.place.clone();
         if hdr.code == TVN_SELCHANGEDW {
             self.visit(place);
         } else {
@@ -1694,8 +1933,12 @@ impl Desktop {
                 return;
             }
             app.tree_pending.borrow_mut().remove(&item);
+            let reveal = app.tree_reveal_wait.get() == Some(item);
+            if reveal {
+                app.tree_reveal_wait.set(None);
+            }
             match result {
-                Ok((_, rows)) => {
+                Ok((meta, rows)) => {
                     let has_children = !rows.is_empty();
                     for row in rows {
                         app.add_tree(
@@ -1703,8 +1946,15 @@ impl Desktop {
                             &row.name,
                             Location {
                                 volume: place.volume.clone(),
-                                parent: Some(row.entry),
+                                parent: Some(row.entry.clone()),
                             },
+                            Some(stashfinder_core::file_operations::EntryRef {
+                                partition_id: place.volume.id.clone(),
+                                filesystem_id: meta.filesystem_id.clone(),
+                                generation: meta.generation.clone(),
+                                revision: meta.revision.clone(),
+                                entry: row.entry,
+                            }),
                         );
                     }
                     let mut update = TVITEMW {
@@ -1717,10 +1967,24 @@ impl Desktop {
                     if has_children && app.tree_expanded(&place) {
                         send(app.tree, TVM_EXPAND, TVE_EXPAND.0 as usize, item);
                     }
+                    if has_children && reveal {
+                        app.sync_tree_location();
+                    }
                 }
                 Err(error) => app.status(&format!("无法展开目录：{error:#}")),
             }
         });
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        if !self.tree_icons.get().is_invalid() {
+            // SAFETY: The tree borrows the image list; Desktop owns it.
+            unsafe {
+                let _ = ImageList_Destroy(Some(self.tree_icons.get()));
+            }
+        }
     }
 }
 
@@ -1774,7 +2038,7 @@ fn search_summary(page: &SearchPage) -> String {
     label
 }
 
-fn add_rows<T>(cache: &mut Rows<T>, offset: usize, rows: Vec<T>) {
+pub(super) fn add_rows<T>(cache: &mut Rows<T>, offset: usize, rows: Vec<T>) {
     cache.retain(|index, _| index.abs_diff(offset) < 550);
     cache.extend(
         rows.into_iter()
@@ -1847,7 +2111,10 @@ async fn start_query(request: SearchRequest) -> Result<u64> {
     result
 }
 
-async fn read_search(id: u64, range: Range<usize>) -> Result<(SearchPage, Vec<SearchHit>)> {
+pub(super) async fn read_search(
+    id: u64,
+    range: Range<usize>,
+) -> Result<(SearchPage, Vec<SearchHit>)> {
     let mut rows = Vec::new();
     loop {
         let offset = range.start + rows.len();
@@ -1901,6 +2168,35 @@ pub(super) fn choice_label(connection: &str) -> &str {
         _ => "状态未确认",
     }
 }
+pub(super) fn format_file_size(raw: Option<&str>) -> String {
+    raw.and_then(|s| s.parse::<u64>().ok())
+        .map_or_else(|| "未知".into(), library::bytes)
+}
+
+pub(super) fn format_attributes(bits: u32) -> String {
+    let flags: String = [
+        (0x10, 'D'),
+        (0x1, 'R'),
+        (0x2, 'H'),
+        (0x4, 'S'),
+        (0x20, 'A'),
+        (0x400, 'L'),
+        (0x800, 'C'),
+        (0x4000, 'E'),
+        (0x1000, 'O'),
+    ]
+    .into_iter()
+    .filter_map(|(mask, label)| (bits & mask != 0).then_some(label))
+    .collect();
+    if !flags.is_empty() {
+        flags
+    } else if bits == 0 {
+        "—".into()
+    } else {
+        format!("0x{bits:X}")
+    }
+}
+
 fn cell(
     row: &stashfinder_core::index::SearchRow,
     column: Option<usize>,
@@ -1925,7 +2221,7 @@ fn cell(
             format!("{} · {}", s.partition_name, choice_label(&s.connection))
         }),
         Some(3) if row.kind == "folder" => "—".into(),
-        Some(3) => row.size.as_deref().unwrap_or("未知").into(),
+        Some(3) => format_file_size(row.size.as_deref()),
         Some(4) => if row.kind == "folder" {
             "文件夹"
         } else {
@@ -1937,7 +2233,7 @@ fn cell(
         Some(7) if row.kind != "folder" => {
             row.name.rsplit_once('.').map_or("", |(_, ext)| ext).into()
         }
-        Some(8) => format!("{:X}", row.attributes),
+        Some(8) => format_attributes(row.attributes),
         Some(9) => search
             .and_then(|s| s.duplicate_group)
             .map_or("—".into(), |g| g.to_string()),
@@ -1977,4 +2273,35 @@ pub(super) fn set_row_state(list: HWND, index: usize, select: bool) {
         ..Default::default()
     };
     send(list, LVM_SETITEMSTATE, index, (&raw const item) as isize);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_sizes_distinguish_missing_metadata_from_zero() {
+        for (raw, expected) in [
+            (None, "未知"),
+            (Some("invalid"), "未知"),
+            (Some("18446744073709551616"), "未知"),
+            (Some("0"), "0 B"),
+            (Some("512"), "512 B"),
+            (Some("1024"), "1.0 KiB"),
+            (Some("1572864"), "1.5 MiB"),
+            (Some("1073741824"), "1.0 GiB"),
+            (Some("1099511627776"), "1.0 TiB"),
+            (Some("1125899906842624"), "1.0 PiB"),
+        ] {
+            assert_eq!(format_file_size(raw), expected);
+        }
+    }
+
+    #[test]
+    fn attributes_show_known_flags_and_preserve_unknown_values() {
+        assert_eq!(format_attributes(0), "—");
+        assert_eq!(format_attributes(0x21), "RA");
+        assert_eq!(format_attributes(0x5c37), "DRHSALCEO");
+        assert_eq!(format_attributes(0x80000000), "0x80000000");
+    }
 }

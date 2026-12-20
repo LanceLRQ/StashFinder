@@ -1,7 +1,7 @@
 use super::*;
 use crate::visuals::{
     self, Image, Kind, Paths,
-    batch::{self, BatchAction, BatchOptions, BatchState},
+    batch::{self, BatchOptions, BatchState},
 };
 use anyhow::Context;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -12,10 +12,9 @@ use std::{
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
-    GetSysColor,
 };
 
-pub(super) const REBUILD_THUMBNAIL: usize = 315;
+pub(super) const REBUILD_THUMBNAIL: usize = 320;
 type Key = (TabId, u64, usize);
 type EntryIconKey = (String, Vec<u8>, Option<String>, Option<String>);
 type PreviewIdentity = (
@@ -23,8 +22,7 @@ type PreviewIdentity = (
     Vec<u8>,
     Option<String>,
     Option<String>,
-    bool,
-    bool,
+    String,
     bool,
 );
 
@@ -32,11 +30,13 @@ type PreviewIdentity = (
 pub(super) struct Images {
     list: Cell<HIMAGELIST>,
     size: Cell<i32>,
+    pixel_size: Cell<i32>,
     generation: Cell<u64>,
     rows: RefCell<HashMap<Key, i32>>,
     entry_icons: RefCell<HashMap<EntryIconKey, i32>>,
     pending: RefCell<HashSet<Key>>,
     bitmap: Cell<HBITMAP>,
+    preview_raster: RefCell<Option<Raster>>,
     preview_key: Cell<Option<Key>>,
     preview_identity: RefCell<Option<PreviewIdentity>>,
     preview_request: RefCell<Option<String>>,
@@ -93,7 +93,11 @@ fn raster(image: &Image) -> Result<Option<Raster>> {
     }))
 }
 
-fn bitmap(image: &Raster, size: i32) -> Result<HBITMAP> {
+fn bitmap(
+    image: &Raster,
+    size: i32,
+    background: windows::Win32::Foundation::COLORREF,
+) -> Result<HBITMAP> {
     let header = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -108,9 +112,10 @@ fn bitmap(image: &Raster, size: i32) -> Result<HBITMAP> {
     };
     let mut address = std::ptr::null_mut();
     let size = size as usize;
-    let (background, surface) =
-        // SAFETY: GDI allocates a writable DIB section for exactly the specified 32-bit rows.
-        unsafe { (GetSysColor(COLOR_WINDOW), CreateDIBSection(None, &header, DIB_RGB_COLORS, &mut address, None, 0)?) };
+    // SAFETY: GDI allocates a writable DIB section for exactly the specified 32-bit rows.
+    let surface =
+        unsafe { CreateDIBSection(None, &header, DIB_RGB_COLORS, &mut address, None, 0)? };
+    let background = background.0;
     let rgb = [
         background as u8,
         (background >> 8) as u8,
@@ -147,7 +152,7 @@ fn bitmap(image: &Raster, size: i32) -> Result<HBITMAP> {
     Ok(surface)
 }
 
-fn batch_status(job: &batch::BatchStatus) -> String {
+pub(super) fn batch_status(job: &batch::BatchStatus) -> String {
     let state = match job.state {
         BatchState::Running => "运行中",
         BatchState::Paused => "已暂停",
@@ -171,6 +176,17 @@ fn batch_status(job: &batch::BatchStatus) -> String {
 }
 
 impl Desktop {
+    pub(super) fn refresh_image_backgrounds(&self) {
+        let size = self.images.size.get();
+        self.set_images(0);
+        self.set_images(size);
+        if let Some(raster) = self.images.preview_raster.borrow().as_ref()
+            && let Ok(picture) = bitmap(raster, 232, self.theme.borrow().palette.content_bg)
+        {
+            self.display_picture(picture);
+        }
+    }
+
     pub(super) fn visual_paths(&self) -> Paths {
         self.paths()
     }
@@ -206,7 +222,10 @@ impl Desktop {
         format!("native-{prefix}-{next}")
     }
     pub(super) fn set_images(&self, size: i32) {
-        let reset = self.images.size.get() != size || self.images.rows.borrow().len() >= 384;
+        let pixel_size = theme::scale_px(size, self.theme.borrow().dpi);
+        let reset = self.images.size.get() != size
+            || self.images.pixel_size.get() != pixel_size
+            || self.images.rows.borrow().len() >= 384;
         if !reset {
             return;
         }
@@ -215,7 +234,7 @@ impl Desktop {
             if size == 0 {
                 HIMAGELIST::default()
             } else {
-                ImageList_Create(size, size, ILC_COLOR32, 16, 16)
+                ImageList_Create(pixel_size, pixel_size, ILC_COLOR32, 16, 16)
             }
         };
         send(
@@ -236,6 +255,7 @@ impl Desktop {
             let _ = unsafe { ImageList_Destroy(Some(previous)) };
         }
         self.images.size.set(size);
+        self.images.pixel_size.set(pixel_size);
         self.images
             .generation
             .set(self.images.generation.get().wrapping_add(1));
@@ -342,6 +362,7 @@ impl Desktop {
             }
         }
         let generation = self.images.generation.get();
+        let pixel_size = self.images.pixel_size.get();
         for (key, ekey, record) in requests {
             let request = self.image_id("row");
             let visuals = self.visuals.clone();
@@ -361,7 +382,11 @@ impl Desktop {
                             request,
                             record.reference,
                             kind,
-                            size as u32,
+                            (pixel_size as u32).min(if matches!(kind, Kind::Icon) {
+                                256
+                            } else {
+                                1024
+                            }),
                             Arc::new(|_| {}),
                         )
                         .await
@@ -370,9 +395,14 @@ impl Desktop {
                         None
                     };
                     if image.as_ref().is_none_or(|i| i.data_url.is_none()) {
-                        image = visuals::type_icon(&visuals, record.row.name, folder, size as u32)
-                            .await
-                            .ok();
+                        image = visuals::type_icon(
+                            &visuals,
+                            record.row.name,
+                            folder,
+                            (pixel_size as u32).min(256),
+                        )
+                        .await
+                        .ok();
                     }
                     image.and_then(|image| raster(&image).ok().flatten())
                 },
@@ -381,14 +411,17 @@ impl Desktop {
                         return;
                     }
                     app.images.pending.borrow_mut().remove(&key);
-                    let index = raster.and_then(|p| bitmap(&p, size).ok()).map_or(0, |bm| {
-                        // SAFETY: The image list copies the bitmap before the owned bitmap is deleted.
-                        unsafe {
-                            let index = ImageList_Add(app.images.list.get(), bm, None);
-                            let _ = DeleteObject(bm.into());
-                            index.max(0)
-                        }
-                    });
+                    let background = app.theme.borrow().palette.content_bg;
+                    let index = raster
+                        .and_then(|p| bitmap(&p, pixel_size, background).ok())
+                        .map_or(0, |bm| {
+                            // SAFETY: The image list copies the bitmap before the owned bitmap is deleted.
+                            unsafe {
+                                let index = ImageList_Add(app.images.list.get(), bm, None);
+                                let _ = DeleteObject(bm.into());
+                                index.max(0)
+                            }
+                        });
                     app.images.rows.borrow_mut().insert(key, index);
                     app.images.entry_icons.borrow_mut().insert(ekey, index);
                     let active = {
@@ -406,6 +439,9 @@ impl Desktop {
         self.images.bitmap.get()
     }
     fn display_picture(&self, picture: HBITMAP) {
+        if picture.is_invalid() {
+            self.images.preview_raster.borrow_mut().take();
+        }
         let previous = self.images.bitmap.replace(picture);
         if !previous.is_invalid() {
             // SAFETY: The inspector reads `self.images.bitmap` synchronously on the UI thread.
@@ -414,29 +450,35 @@ impl Desktop {
         chrome::invalidate(self.preview);
     }
     pub(super) fn update_preview(&self) {
-        let (home, enabled, tab, epoch) = {
+        let (home, tasks, enabled, tab, epoch) = {
             let tabs = self.tabs.borrow();
             let tab = tabs.active();
             (
                 matches!(tab.pane, Page::Overview),
+                matches!(tab.pane, Page::Tasks),
                 tab.preview && matches!(tab.pane, Page::Browse(_) | Page::Search(_)),
                 tab.id,
                 tab.epoch,
             )
         };
-        if home {
+        if home || tasks {
+            self.images.preview_key.set(None);
+            if let Some(request) = self.images.preview_request.take() {
+                visuals::cancel(&self.visuals, &request);
+            }
             self.images.preview_identity.borrow_mut().take();
             if !self.images.bitmap.get().is_invalid() {
                 self.display_picture(HBITMAP::default());
             }
-            self.set_inspector(self.asset_inspector_model());
+            self.set_inspector(if tasks {
+                self.task_inspector_model()
+            } else {
+                self.asset_inspector_model()
+            });
             return;
         }
         let selected = enabled.then(|| self.single()).flatten();
         let key = selected.map(|i| (tab, epoch, i));
-        if key.is_some() && key == self.images.preview_key.get() {
-            return;
-        }
         let record = enabled
             .then(|| selected.and_then(|i| self.record(i)))
             .flatten();
@@ -446,13 +488,14 @@ impl Desktop {
                 r.row.entry.clone(),
                 r.row.size.clone(),
                 r.row.modified.clone(),
-                r.online,
-                r.history,
+                r.connection.clone(),
                 r.partial,
             )
         });
-        if next_identity.is_some() && *self.images.preview_identity.borrow() == next_identity {
-            self.images.preview_key.set(key);
+        if key.is_some()
+            && key == self.images.preview_key.get()
+            && *self.images.preview_identity.borrow() == next_identity
+        {
             return;
         }
         if let Some(request) = self.images.preview_request.take() {
@@ -490,12 +533,11 @@ impl Desktop {
             self.set_inspector(model);
             return;
         };
-        let (state_label, state_tone) = if record.history {
-            ("历史记录", inspector::BadgeTone::Warning)
-        } else if record.online {
-            ("在线", inspector::BadgeTone::Success)
-        } else {
-            ("离线", inspector::BadgeTone::Muted)
+        let state_label = files::choice_label(&record.connection);
+        let state_tone = match record.connection.as_str() {
+            "online" => inspector::BadgeTone::Success,
+            "offline" => inspector::BadgeTone::Muted,
+            _ => inspector::BadgeTone::Warning,
         };
         let is_folder = record.row.kind == "folder";
         let mut warnings = vec![];
@@ -539,7 +581,7 @@ impl Desktop {
             subtitle: Some(if is_folder {
                 "文件夹".into()
             } else {
-                record.row.size.clone().unwrap_or_else(|| "大小未知".into())
+                files::format_file_size(record.row.size.as_deref())
             }),
             badge: Some((
                 format!("{} · {state_label}", record.source.name),
@@ -595,8 +637,11 @@ impl Desktop {
                 let mut model = base_model;
                 match result {
                     Ok((image, Some(raster))) => {
-                        match bitmap(&raster, 232) {
-                            Ok(bm) => app.display_picture(bm),
+                        match bitmap(&raster, 232, app.theme.borrow().palette.content_bg) {
+                            Ok(bm) => {
+                                app.images.preview_raster.replace(Some(raster));
+                                app.display_picture(bm);
+                            }
                             Err(e) => {
                                 model.thumbnail_caption = Some(format!("缩略图无法显示：{e:#}"));
                                 app.set_inspector(model);
@@ -658,7 +703,11 @@ impl Desktop {
             }
         });
     }
-    pub(super) fn analyze_files(&self, selected: Option<stashfinder_core::assets::Asset>) {
+    pub(super) fn analyze_files(
+        &self,
+        selected: Option<stashfinder_core::assets::Asset>,
+        folder: Option<(String, Vec<u8>, String)>,
+    ) {
         let mounted = self
             .snapshot
             .borrow()
@@ -679,18 +728,6 @@ impl Desktop {
                     .position(|a| a.registration.partition_id == s.registration.partition_id)
             })
             .unwrap_or(0);
-        let folder = {
-            let tabs = self.tabs.borrow();
-            if let Page::Browse(b) = &tabs.active().pane {
-                b.location().zip(b.directory.as_ref()).and_then(|(p, d)| {
-                    p.parent
-                        .as_ref()
-                        .map(|parent| (p.volume.id.clone(), parent.clone(), d.generation.clone()))
-                })
-            } else {
-                None
-            }
-        };
         let mut fields = vec![
             Field::Choice(
                 "分区",
@@ -748,71 +785,6 @@ impl Desktop {
         );
     }
     pub(super) fn batch_progress(&self) {
-        loop {
-            let Some(job) = batch::status(&self.visuals) else {
-                info(self.hwnd, "缩略图与文件分析", "暂无文件分析或缩略图任务。");
-                return;
-            };
-            let subtitle = format!(
-                "已保存 {} · 跳过 {} · 不支持 {} · 失败 {}{}",
-                job.saved,
-                job.skipped,
-                job.unsupported,
-                job.failed,
-                if job.analysing {
-                    format!(
-                        " · 视频 {} · 其他 {} · 未识别 {}",
-                        job.videos, job.other, job.unknown
-                    )
-                } else {
-                    String::new()
-                }
-            );
-            let actions = vec![
-                "刷新".into(),
-                "暂停".into(),
-                "继续".into(),
-                "取消任务".into(),
-                "查看日志".into(),
-            ];
-            let Some(mut form) = self.ask(
-                &batch_status(&job),
-                &[
-                    Field::Choice("任务操作", actions, 0),
-                    Field::Choice("处理统计", vec![subtitle], 0),
-                    Field::Choice(
-                        "分区 / 错误",
-                        vec![job.error.clone().unwrap_or(job.partition_id)],
-                        0,
-                    ),
-                ],
-            ) else {
-                return;
-            };
-            match form.choice() {
-                1 => batch::control(&self.visuals, BatchAction::Pause),
-                2 => batch::control(&self.visuals, BatchAction::Resume),
-                3 => batch::control(&self.visuals, BatchAction::Cancel),
-                4 => {
-                    let path = self.local_path.join("thumbnail-jobs.log");
-                    match std::fs::read_to_string(path) {
-                        Ok(log) => {
-                            let tail = log
-                                .lines()
-                                .rev()
-                                .take(18)
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .rev()
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            info(self.hwnd, "文件分析日志", &tail);
-                        }
-                        Err(_) => info(self.hwnd, "文件分析日志", "暂无错误日志。"),
-                    }
-                }
-                _ => {}
-            }
-        }
+        modals::open_batch_progress_modal(self);
     }
 }

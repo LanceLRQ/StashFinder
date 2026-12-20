@@ -119,6 +119,12 @@ pub fn verify(target: &PreparedTarget, destination: bool) -> Result<PathBuf> {
     shell_path(&path)
 }
 
+/// Menu binding accepts verified directories, including read-only volume roots.
+pub fn verify_menu_directory(target: &PreparedTarget) -> Result<PathBuf> {
+    let path = verify_with(target, true, inspect)?;
+    shell_path(&path)
+}
+
 /// Shell operations need a mounted DOS path; FILE_NAME_OPENED preserves the selected hard-link name.
 pub(crate) fn shell_path(path: &Path) -> Result<PathBuf> {
     let file = OpenOptions::new()

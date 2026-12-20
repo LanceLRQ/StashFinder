@@ -196,6 +196,7 @@ pub(super) fn popup(owner: HWND, groups: &[(&str, &[(usize, &str)])]) -> Result<
 #[derive(Clone)]
 pub(super) enum Field {
     Edit(&'static str, String),
+    Rename(&'static str, String, bool),
     Check(&'static str, bool),
     Choice(&'static str, Vec<String>, usize),
     Registration(Vec<(String, String)>),
@@ -238,6 +239,19 @@ impl Values {
 }
 
 const EDIT_REGISTRATION_NAME: usize = 1000;
+
+pub(super) fn rename_stem_utf16_len(name: &str, is_folder: bool) -> usize {
+    let stem = if !is_folder
+        && let Some((stem, ext)) = name.rsplit_once('.')
+        && !stem.trim_matches('.').is_empty()
+        && !ext.is_empty()
+    {
+        stem
+    } else {
+        name
+    };
+    stem.encode_utf16().count()
+}
 
 impl Field {
     fn height(&self) -> i32 {
@@ -312,6 +326,20 @@ unsafe extern "system" fn form_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                 if let Err(error) = init_form(hwnd, form) {
                     form.result = Some(Err(error));
                     let _ = EndDialog(hwnd, 0);
+                } else if let Some((Field::Rename(_, name, folder), &edit)) = form
+                    .fields
+                    .iter()
+                    .zip(&form.children)
+                    .find(|(f, _)| matches!(f, Field::Rename(..)))
+                {
+                    focus(edit);
+                    send(
+                        edit,
+                        EM_SETSEL,
+                        0,
+                        rename_stem_utf16_len(name, *folder) as isize,
+                    );
+                    return 0;
                 }
                 1
             }
@@ -379,7 +407,7 @@ unsafe extern "system" fn form_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                         .iter()
                         .zip(&form.children)
                         .map(|(field, &h)| match field {
-                            Field::Edit(..) => Value::Text(text(h)),
+                            Field::Edit(..) | Field::Rename(..) => Value::Text(text(h)),
                             Field::Check(..) => Value::Check(checked(h)),
                             Field::Choice(..) => {
                                 Value::Choice(send(h, CB_GETCURSEL, 0, 0).max(0) as usize)
@@ -487,7 +515,7 @@ fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
     for (i, field) in form.fields.iter().enumerate() {
         let id = 10 + i;
         let (label, control, height, full) = match field {
-            Field::Edit(label, value) => (
+            Field::Edit(label, value) | Field::Rename(label, value, _) => (
                 *label,
                 child(
                     hwnd,
@@ -652,5 +680,25 @@ pub(super) fn app_directory(id: &str, local: bool) -> Result<std::path::PathBuf>
         };
         CoTaskMemFree(Some(path.0.cast()));
         Ok(directory.context("应用数据路径不可用")?.join(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_selection_uses_utf16_offsets_and_keeps_the_extension() {
+        for (name, folder, expected) in [
+            ("report.pdf", false, 6),
+            ("report.final.pdf", false, 12),
+            ("README", false, 6),
+            (".gitignore", false, 10),
+            (".env.local", false, 4),
+            ("v1.2", true, 4),
+            ("文😀件.txt", false, 4),
+        ] {
+            assert_eq!(rename_stem_utf16_len(name, folder), expected);
+        }
     }
 }

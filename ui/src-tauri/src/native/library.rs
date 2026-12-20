@@ -25,6 +25,7 @@ const TASK_CHOOSE: usize = 314;
 pub(super) const TASK_GROUP_FIRST: usize = 315;
 pub(super) const TASK_PARTITION: usize = 319;
 pub(super) const TASK_GROUPS: [&str; 4] = ["最近动态", "当前", "需处理", "历史"];
+const RECENT_TASK_LIMIT: usize = 5;
 pub(super) const ASSET_MENU: &[(usize, &str)] = &[
     (files::OPEN, "浏览所选分区"),
     (REGISTER, "登记分区…"),
@@ -77,8 +78,9 @@ fn connection(asset: &Asset) -> &str {
         _ => choice_label(&asset.connection),
     }
 }
-fn bytes(count: u64) -> String {
+pub(super) fn bytes(count: u64) -> String {
     for (unit, divisor) in [
+        ("PiB", 1_u64 << 50),
         ("TiB", 1_u64 << 40),
         ("GiB", 1 << 30),
         ("MiB", 1 << 20),
@@ -129,6 +131,24 @@ fn task_label(task: &Task) -> &str {
         other => other,
     }
 }
+
+fn filtered_task_group(task: &Task, partition: Option<&str>) -> Option<usize> {
+    let group = task_group(task);
+    ((!task.automatic || group == 2) && partition.is_none_or(|id| id == task.partition_id))
+        .then_some(group)
+}
+
+fn task_counts(tasks: &[Task], partition: Option<&str>) -> [usize; 4] {
+    let mut counts = [0; 4];
+    for group in tasks
+        .iter()
+        .filter_map(|t| filtered_task_group(t, partition))
+    {
+        counts[group] += 1;
+    }
+    counts[0] = counts[1..].iter().sum::<usize>().min(RECENT_TASK_LIMIT);
+    counts
+}
 fn task_state(task: &Task) -> &str {
     match task.state.as_str() {
         "queued" => "等待执行",
@@ -145,6 +165,18 @@ fn task_state(task: &Task) -> &str {
 }
 fn phase(phase: &str) -> &str {
     stashfinder_native_search::phase_label(phase)
+}
+
+fn task_badge(task: &Task) -> (String, inspector::BadgeTone) {
+    use inspector::BadgeTone::*;
+    let tone = match task.state.as_str() {
+        "running" | "queued" => Accent,
+        "completed" => Success,
+        "failed" | "interrupted" => Danger,
+        "waiting" | "needs_confirmation" => Warning,
+        _ => Muted,
+    };
+    (task_state(task).into(), tone)
 }
 
 pub(super) async fn accepted(action: Action) -> Result<()> {
@@ -434,15 +466,91 @@ impl Desktop {
         else {
             return (String::new(), inspector::BadgeTone::Muted);
         };
-        let label = task_state(task).to_owned();
-        let tone = match task.state.as_str() {
-            "running" | "queued" => inspector::BadgeTone::Accent,
-            "completed" => inspector::BadgeTone::Success,
-            "failed" | "interrupted" => inspector::BadgeTone::Danger,
-            "waiting" | "needs_confirmation" => inspector::BadgeTone::Warning,
-            _ => inspector::BadgeTone::Muted,
+        task_badge(task)
+    }
+    pub(super) fn task_inspector_model(&self) -> inspector::InspectorModel {
+        let automatic = self.automatic.get();
+        let action = |command_id, label, enabled| inspector::InspectorAction {
+            command_id,
+            label,
+            enabled,
         };
-        (label, tone)
+        let mut model = inspector::InspectorModel::default();
+        if let Some(task) = self.selected_task() {
+            model.title = self.asset_name(&task.partition_id);
+            model.subtitle = Some(task_label(&task).into());
+            model.badge = Some(task_badge(&task));
+            model.fields = vec![
+                (
+                    "执行阶段".into(),
+                    task.phase.as_deref().map(phase).unwrap_or("未知").into(),
+                ),
+                ("创建时间".into(), date(Some(task.created))),
+                ("更新时间".into(), date(Some(task.updated))),
+            ];
+            model.warnings.extend(task.error.clone());
+            if task_group(&task) == 1 {
+                model
+                    .actions
+                    .push(action(CANCEL_TASK, "取消任务", automatic.is_some()));
+                model
+                    .actions
+                    .push(action(PAUSE, "暂停分区", automatic.is_some()));
+            } else if self.retry_eligible(&task) {
+                model
+                    .actions
+                    .push(action(RETRY_TASK, "重试", automatic.is_some()));
+            } else if task.state == "needs_confirmation" {
+                let available = self
+                    .selected_volume_for_command()
+                    .as_ref()
+                    .is_some_and(eligible);
+                model.actions.push(action(
+                    TASK_CHOOSE,
+                    "选择索引方式",
+                    automatic.is_some() && available,
+                ));
+            }
+        } else {
+            model.title = "索引任务概览".into();
+            model.subtitle = Some("选择任务可查看阶段、时间和错误详情。".into());
+            if let Some(enabled) = automatic {
+                let tasks = self.tasks.borrow();
+                let partition = self.task_partition.borrow();
+                let in_scope = |id: &str| partition.as_deref().is_none_or(|p| p == id);
+                let running = tasks
+                    .iter()
+                    .filter(|t| in_scope(&t.partition_id) && t.state == "running")
+                    .count();
+                let attention = task_counts(&tasks, partition.as_deref())[2];
+                let paused = self
+                    .task_indexes
+                    .borrow()
+                    .iter()
+                    .filter(|p| p.paused && in_scope(&p.partition_id))
+                    .count();
+                model.fields = vec![
+                    (
+                        "自动更新".into(),
+                        if enabled { "已开启" } else { "已关闭" }.into(),
+                    ),
+                    ("运行中".into(), running.to_string()),
+                    ("需处理".into(), attention.to_string()),
+                    ("已暂停分区".into(), paused.to_string()),
+                ];
+                if paused > 0 {
+                    model.actions.push(action(RESUME, "继续分区…", true));
+                }
+            }
+            model.actions.push(action(REFRESH, "刷新任务", true));
+        }
+        if automatic.is_none() {
+            model
+                .warnings
+                .push("任务状态和自动更新设置尚未确认，可按 F5 刷新。".into());
+        }
+        model.actions.push(action(BATCH, "分析进度", true));
+        model
     }
     pub(super) fn asset_inspector_model(&self) -> inspector::InspectorModel {
         let snapshot = self.snapshot.borrow();
@@ -664,6 +772,8 @@ impl Desktop {
                     } else if changed && matches!(app.tabs.borrow().active().pane, Page::Search(_))
                     {
                         app.show_search_scope();
+                    } else if changed && matches!(app.tabs.borrow().active().pane, Page::Tasks) {
+                        app.present_tasks();
                     }
                     app.refresh_status_right();
                 }
@@ -778,6 +888,10 @@ impl Desktop {
                     let was_known = app.automatic.replace(None).is_some();
                     if was_known {
                         app.task_buttons();
+                        if tasks_open {
+                            app.update_task_filter_controls();
+                            app.update_preview();
+                        }
                     }
                     if tasks_open {
                         app.status(&format!("无法读取索引任务：{e:#}（保留上次结果，F5 重试）"));
@@ -824,9 +938,6 @@ impl Desktop {
         }
     }
     pub(super) fn update_task_filter_controls(&self) {
-        for (i, button) in self.task_groups.into_iter().enumerate() {
-            check(button, i == self.task_filter.get());
-        }
         let mut options = self.task_filter_options.borrow_mut();
         let available = self
             .snapshot
@@ -861,6 +972,19 @@ impl Desktop {
         if selected == 0 {
             self.task_partition.borrow_mut().take();
         }
+        let counts = task_counts(
+            &self.tasks.borrow(),
+            self.task_partition.borrow().as_deref(),
+        );
+        for (i, button) in self.task_groups.into_iter().enumerate() {
+            check(button, i == self.task_filter.get());
+            let label = if self.automatic.get().is_some() {
+                format!("{} ({})", TASK_GROUPS[i], counts[i])
+            } else {
+                TASK_GROUPS[i].into()
+            };
+            set_text(button, &label);
+        }
     }
     pub(super) fn change_task_partition(&self) {
         let selected = send(self.task_partition_picker, CB_GETCURSEL, 0, 0);
@@ -882,14 +1006,13 @@ impl Desktop {
         let mut rows = tasks
             .iter()
             .filter(|t| {
-                (!t.automatic || task_group(t) == 2)
-                    && (group == 0 || group == task_group(t))
-                    && partition.as_ref().is_none_or(|p| p == &t.partition_id)
+                filtered_task_group(t, partition.as_deref())
+                    .is_some_and(|g| group == 0 || group == g)
             })
             .collect::<Vec<_>>();
         rows.sort_by_key(|t| std::cmp::Reverse(t.updated));
         if group == 0 {
-            rows.truncate(5);
+            rows.truncate(RECENT_TASK_LIMIT);
         }
         let rows = rows.into_iter().map(|t| t.id.clone()).collect::<Vec<_>>();
         let position = selected
@@ -1260,7 +1383,38 @@ impl Desktop {
                     });
                 }
             }
-            ANALYZE => self.analyze_files(self.selected_volume_for_command()),
+            ANALYZE => {
+                let selected = self.single().and_then(|i| self.record(i));
+                let asset = if let Some(record) = &selected {
+                    if !record.online {
+                        self.status("所选记录没有已确认的在线身份");
+                        return true;
+                    }
+                    match self.menu_asset(&record.source) {
+                        Ok(asset) => Some(asset),
+                        Err(e) => {
+                            self.status(&e.to_string());
+                            return true;
+                        }
+                    }
+                } else {
+                    self.selected_volume_for_command()
+                };
+                let folder = if let Some(record) = selected {
+                    (record.row.kind == "folder").then_some((
+                        record.source.id,
+                        record.row.entry,
+                        record.reference.generation,
+                    ))
+                } else if let Page::Browse(b) = &self.tabs.borrow().active().pane {
+                    b.location().zip(b.directory.as_ref()).and_then(|(p, d)| {
+                        Some((p.volume.id.clone(), p.parent.clone()?, d.generation.clone()))
+                    })
+                } else {
+                    None
+                };
+                self.analyze_files(asset, folder)
+            }
             BATCH => self.batch_progress(),
             REPORT => self.operation_report(),
             CANCEL_OPERATION => self.cancel_operation(),
@@ -1283,4 +1437,58 @@ fn candidate_label(candidate: &Candidate) -> String {
             ""
         }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(partition: &str, state: &str, automatic: bool) -> Task {
+        Task {
+            id: state.into(),
+            partition_id: partition.into(),
+            kind: "scan".into(),
+            mode: IndexMode::ScanOnly,
+            automatic,
+            state: state.into(),
+            created: 1,
+            updated: 2,
+            error: None,
+            phase: None,
+        }
+    }
+
+    #[test]
+    fn inspector_badges_distinguish_failed_waiting_and_successful_tasks() {
+        for (state, label, tone) in [
+            ("failed", "失败", inspector::BadgeTone::Danger),
+            (
+                "needs_confirmation",
+                "等待确认",
+                inspector::BadgeTone::Warning,
+            ),
+            ("completed", "已完成", inspector::BadgeTone::Success),
+        ] {
+            let badge = task_badge(&task("a", state, false));
+            assert_eq!(badge.0, label);
+            assert!(badge.1 == tone);
+        }
+    }
+
+    #[test]
+    fn task_counts_follow_partition_and_automatic_task_filters() {
+        let rows = [
+            task("a", "running", false),
+            task("a", "completed", true),
+            task("a", "needs_confirmation", true),
+            task("b", "cancelled", false),
+        ];
+        assert_eq!(task_counts(&rows, None), [3, 1, 1, 1]);
+        assert_eq!(task_counts(&rows, Some("a")), [2, 1, 1, 0]);
+        assert_eq!(task_counts(&rows, Some("b")), [1, 0, 0, 1]);
+        assert_eq!(
+            task_counts(&vec![task("a", "running", false); 8], None),
+            [5, 8, 0, 0]
+        );
+    }
 }

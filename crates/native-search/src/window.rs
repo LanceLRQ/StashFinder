@@ -310,6 +310,7 @@ pub(super) fn run(endpoint: Endpoint, initial: Option<Location>) -> Result<()> {
             )),
         );
         SendMessageW(list, LVM_SETUNICODEFORMAT, Some(WPARAM(1)), None);
+        let _ = SetWindowTheme(list, w!("Explorer"), None);
 
         let (requests, rx) = watch::channel(None);
         let (send, updates) = mpsc::channel();

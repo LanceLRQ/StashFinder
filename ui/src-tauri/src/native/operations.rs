@@ -14,7 +14,7 @@ pub(super) struct FileRecord {
     pub reference: EntryRef,
     pub online: bool,
     pub partial: bool,
-    pub history: bool,
+    pub connection: String,
 }
 impl FileRecord {
     fn search(result: &SearchHit) -> Self {
@@ -34,12 +34,12 @@ impl FileRecord {
             row: result.file.clone(),
             online: result.connection == "online",
             partial: result.partial,
-            history: result.connection == "historical",
+            connection: result.connection.clone(),
         }
     }
 }
 
-enum Input {
+pub(super) enum Input {
     Ready(SelectionInput),
     Directory {
         input: SelectionInput,
@@ -49,7 +49,10 @@ enum Input {
 }
 
 impl Input {
-    async fn resolve(self) -> Result<SelectionInput> {
+    pub(super) async fn resolve(
+        self,
+        mut on_row: impl FnMut(usize, &SearchRow),
+    ) -> Result<SelectionInput> {
         let Self::Directory {
             mut input,
             directory,
@@ -66,15 +69,16 @@ impl Input {
             request.offset = u32::try_from(start).context("选择超出目录位置范围")?;
             let (_, rows) = files::read_directory(request, end).await?;
             ensure!(rows.len() >= end - start, "选择已变化，请刷新目录");
-            input
-                .entries
-                .extend(rows.into_iter().take(end - start).map(|row| row.entry));
+            for (index, row) in (start..end).zip(rows) {
+                on_row(index, &row);
+                input.entries.push(row.entry);
+            }
         }
         Ok(input)
     }
 }
 
-fn spans(positions: &[usize]) -> Vec<[usize; 2]> {
+pub(super) fn spans(positions: &[usize]) -> Vec<[usize; 2]> {
     let mut spans: Vec<[usize; 2]> = vec![];
     for &position in positions {
         match spans.last_mut() {
@@ -94,12 +98,23 @@ impl Desktop {
                 let source = browse.location()?.volume.clone();
                 let directory = browse.directory.as_ref()?;
                 let row = directory.records.get(&i)?.clone();
-                let online = self.snapshot.borrow().assets.iter().any(|a| {
-                    a.registration.partition_id == source.id
-                        && a.registration.filesystem_id == source.filesystem
-                        && a.connection == "online"
-                        && a.error.is_none()
-                });
+                let snapshot = self.snapshot.borrow();
+                let connection = snapshot
+                    .assets
+                    .iter()
+                    .find(|a| {
+                        a.registration.partition_id == source.id
+                            && a.registration.filesystem_id == source.filesystem
+                    })
+                    .map_or("uncertain", |a| {
+                        if a.registration.state == "historical" {
+                            "historical"
+                        } else if snapshot.error.is_some() || a.error.is_some() {
+                            "uncertain"
+                        } else {
+                            a.connection.as_str()
+                        }
+                    });
                 Some(FileRecord {
                     reference: EntryRef {
                         partition_id: source.id.clone(),
@@ -110,22 +125,22 @@ impl Desktop {
                     },
                     source,
                     row,
-                    online,
+                    online: connection == "online",
                     partial: directory.partial,
-                    history: false,
+                    connection: connection.into(),
                 })
             }
             _ => None,
         }
     }
-    fn destination(&self) -> Option<EntryRef> {
+    pub(super) fn destination(&self) -> Option<EntryRef> {
         let tabs = self.tabs.borrow();
         let Page::Browse(b) = &tabs.active().pane else {
             return None;
         };
         let place = b.location()?;
         let d = b.directory.as_ref()?;
-        if d.partial || tabs.active().pending {
+        if b.stale || d.partial || tabs.active().pending {
             return None;
         }
         let asset = self.snapshot.borrow();
@@ -139,15 +154,9 @@ impl Desktop {
         {
             return None;
         }
-        Some(EntryRef {
-            partition_id: place.volume.id.clone(),
-            filesystem_id: place.volume.filesystem.clone(),
-            generation: d.generation.clone(),
-            revision: d.revision.clone(),
-            entry: d.location.clone(),
-        })
+        b.directory_reference()
     }
-    fn input(&self, selection: Selection) -> Result<Input> {
+    pub(super) fn input(&self, selection: Selection) -> Result<Input> {
         let tabs = self.tabs.borrow();
         match &tabs.active().pane {
             Page::Search(s) => {
@@ -155,7 +164,8 @@ impl Desktop {
                 Ok(Input::Ready(SelectionInput {
                     origin: SelectionOrigin::Search {
                         id,
-                        range: matches!(selection, Selection::All).then_some([0, s.total]),
+                        range: matches!(selection, Selection::All)
+                            .then(|| [0, s.total.saturating_sub(1)]),
                     },
                     entries: vec![],
                     positions: if let Selection::Positions(rows) = selection {
@@ -166,19 +176,12 @@ impl Desktop {
                 }))
             }
             Page::Browse(b) => {
-                let place = b.location().context("请选择分区")?;
                 let d = b.directory.as_ref().context("请先读取目录")?;
                 let all = matches!(selection, Selection::All);
                 let mut input = SelectionInput {
                     origin: SelectionOrigin::Directory {
                         all,
-                        context: EntryRef {
-                            partition_id: place.volume.id.clone(),
-                            filesystem_id: place.volume.filesystem.clone(),
-                            generation: d.generation.clone(),
-                            revision: d.revision.clone(),
-                            entry: d.location.clone(),
-                        },
+                        context: b.directory_reference().context("目录身份不可用")?,
                         filter: if all {
                             b.filter.clone().map(Box::new)
                         } else {
@@ -213,9 +216,6 @@ impl Desktop {
         }
     }
     pub(super) fn may_operate(&self, id: usize) -> bool {
-        if matches!(&self.tabs.borrow().active().pane, Page::Browse(b) if b.stale) {
-            return id == files::PROPERTIES;
-        }
         if id == files::PASTE {
             return self.destination().is_some();
         }
@@ -228,6 +228,10 @@ impl Desktop {
         }
         if count > MAX_SELECTED {
             return false;
+        }
+        if matches!(&self.tabs.borrow().active().pane, Page::Browse(b) if b.stale) {
+            return matches!(id, files::COPY_NAME | files::COPY_PATH | files::MORE)
+                || (id == files::BROWSE_PARENT && count == 1);
         }
         let selected = self.single().and_then(|i| self.record(i));
         if let Some(record) = &selected {
@@ -304,7 +308,10 @@ impl Desktop {
                 return;
             }
         }
-        if command == files::PROPERTIES && item.as_ref().is_none_or(|r| !r.online) {
+        if command == files::PROPERTIES
+            && (item.as_ref().is_none_or(|r| !r.online)
+                || matches!(&self.tabs.borrow().active().pane, Page::Browse(b) if b.stale))
+        {
             self.tabs.borrow_mut().active_mut().preview = true;
             self.update_preview();
             self.layout();
@@ -322,11 +329,13 @@ impl Desktop {
             let t = self.tabs.borrow();
             (t.active().id, t.active().epoch)
         };
-        let point = self.local_cursor();
         self.status("正在核验文件选区…");
         self.spawn(
             async move {
-                let input = selection.resolve().await.map_err(|e| format!("{e:#}"))?;
+                let input = selection
+                    .resolve(|_, _| {})
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
                 ops::prepare(&state, input, records).await
             },
             move |app, result| {
@@ -355,22 +364,21 @@ impl Desktop {
                     files::COPY_PATH => FileAction::CopyPath,
                     files::DRAG => FileAction::Drag,
                     files::PROPERTIES => FileAction::Properties,
-                    files::MORE if prepared.same_parent => FileAction::More {
-                        x: point.x as f64,
-                        y: point.y as f64,
-                    },
                     files::RENAME => {
-                        let original = item
-                            .as_ref()
-                            .map(|i| i.row.name.clone())
-                            .unwrap_or_default();
-                        let Some(mut form) =
-                            app.ask("重命名", &[Field::Edit("名称", original.clone())])
-                        else {
+                        let Some(record) = &item else { return };
+                        let original = &record.row.name;
+                        let Some(mut form) = app.ask(
+                            "重命名",
+                            &[Field::Rename(
+                                "名称",
+                                original.clone(),
+                                record.row.kind == "folder",
+                            )],
+                        ) else {
                             return;
                         };
                         let name = form.text();
-                        if name == original {
+                        if &name == original {
                             return;
                         }
                         refresh = true;
@@ -423,75 +431,12 @@ impl Desktop {
             Err(error) => self.status(&format!("文件操作未完成：{error}")),
         }
     }
-    fn local_cursor(&self) -> POINT {
-        let mut point = POINT::default();
-        // SAFETY: Reads and converts the cursor point for a window on this thread.
-        unsafe {
-            let _ = GetCursorPos(&mut point);
-            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut point);
-        }
-        point
-    }
     pub(super) fn cancel_operation(&self) {
         ops::cancel(&self.operation);
         self.status("正在取消文件操作…");
     }
     pub(super) fn operation_report(&self) {
-        let mut offset = 0;
-        loop {
-            let report = match ops::report(&self.operation, None, offset) {
-                Ok(Some(report)) => report,
-                Ok(None) => {
-                    info(self.hwnd, "文件操作结果", "暂无操作结果。");
-                    return;
-                }
-                Err(e) => {
-                    info(self.hwnd, "文件操作结果", &e);
-                    return;
-                }
-            };
-            let mut lines = report
-                .rows
-                .iter()
-                .map(|row| {
-                    use stashfinder_core::file_operations::OutcomeState;
-                    let status = match row.state {
-                        OutcomeState::Completed => "已完成",
-                        OutcomeState::Failed => "失败",
-                        OutcomeState::Skipped => "已跳过",
-                        OutcomeState::NotRun => "未执行",
-                    };
-                    format!(
-                        "{status} · {}{}",
-                        row.source,
-                        row.error
-                            .as_deref()
-                            .or(row.destination.as_deref())
-                            .or(row.note.as_deref())
-                            .map_or(String::new(), |s| format!(" · {s}"))
-                    )
-                })
-                .collect::<Vec<_>>();
-            if lines.is_empty() {
-                lines.push("暂无明细".into());
-            }
-            let title = format!("文件操作结果 · {} / {}", report.completed, report.total);
-            let mut details = vec![Field::Choice("逐项结果", lines, 0)];
-            if report.next.is_some() {
-                details.push(Field::Check("查看下一页", false));
-            }
-            let Some(mut form) = self.ask(&title, &details) else {
-                return;
-            };
-            form.choice();
-            if let Some(next) = report.next
-                && form.check()
-            {
-                offset = next;
-            } else {
-                return;
-            }
-        }
+        modals::open_operation_report_modal(self);
     }
     pub(super) fn guard_close(&self) -> bool {
         if self.exporting.cancel() {

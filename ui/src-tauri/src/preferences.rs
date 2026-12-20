@@ -22,6 +22,15 @@ pub enum FileView {
     Large,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preferences {
@@ -45,8 +54,12 @@ pub struct Preferences {
     pub default_view: FileView,
     #[serde(default)]
     pub default_preview: bool,
-    #[serde(default = "default_show_status")]
+    #[serde(default = "default_true")]
     pub show_status_bar: bool,
+    #[serde(default = "default_true")]
+    pub native_context_menu: bool,
+    #[serde(default)]
+    pub theme: ThemeMode,
 }
 
 impl Default for Preferences {
@@ -61,6 +74,8 @@ impl Default for Preferences {
             default_view: FileView::Details,
             default_preview: false,
             show_status_bar: true,
+            native_context_menu: true,
+            theme: ThemeMode::System,
             categories: default_categories(),
             filter_presets: Vec::new(),
             search_bookmarks: Vec::new(),
@@ -68,7 +83,7 @@ impl Default for Preferences {
         }
     }
 }
-fn default_show_status() -> bool {
+fn default_true() -> bool {
     true
 }
 
@@ -314,10 +329,28 @@ mod tests {
         .unwrap();
         assert!(!old.search_online_only && !old.search_include_history && !old.default_preview);
         assert_eq!(old.default_view, FileView::Details);
+        assert_eq!(old.theme, ThemeMode::System);
         assert!(old.show_status_bar);
+        assert!(old.native_context_menu);
         assert!(serde_json::from_str::<Preferences>(
             r#"{"version":1,"collapsed":false,"start_page":"overview","include_path":true,"default_view":"invalid"}"#
         ).is_err());
+    }
+    #[test]
+    fn theme_preference_round_trips_all_modes() {
+        for (mode, name) in [
+            (ThemeMode::System, "system"),
+            (ThemeMode::Light, "light"),
+            (ThemeMode::Dark, "dark"),
+        ] {
+            let prefs = Preferences {
+                theme: mode,
+                ..Default::default()
+            };
+            let json = serde_json::to_value(&prefs).unwrap();
+            assert_eq!(json["theme"], name);
+            assert_eq!(serde_json::from_value::<Preferences>(json).unwrap(), prefs);
+        }
     }
     #[test]
     fn round_trips_presets_and_clears_a_removed_selection_without_losing_legacy_categories() {
@@ -379,6 +412,7 @@ mod tests {
         assert_eq!(defaults, Preferences::default());
         assert!(!path.exists());
         let first = Preferences {
+            native_context_menu: false,
             collapsed: true,
             start_page: Page::Files,
             include_path: false,

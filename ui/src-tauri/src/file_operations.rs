@@ -1,7 +1,11 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use stashfinder_core::{Action, MAX_FRAME, Response, file_operations::*};
-use stashfinder_windows::{file_operations::verify, ipc, shell};
+use stashfinder_windows::{
+    context_menu::{self, AppMenuItem, MenuOutcome, MenuPoint},
+    file_operations::verify,
+    ipc, shell,
+};
 use std::{
     sync::{
         Arc, Mutex,
@@ -117,6 +121,23 @@ pub async fn prepare(
     input: SelectionInput,
     records_only: bool,
 ) -> Result<PreparedSummary, String> {
+    prepare_selection(state, input, records_only, None).await
+}
+
+pub async fn prepare_menu(
+    state: &Operations,
+    input: SelectionInput,
+    count: usize,
+) -> Result<PreparedSummary, String> {
+    prepare_selection(state, input, false, Some(count)).await
+}
+
+async fn prepare_selection(
+    state: &Operations,
+    input: SelectionInput,
+    records_only: bool,
+    menu_count: Option<usize>,
+) -> Result<PreparedSummary, String> {
     let id = state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
     let shared = state.inner.clone();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -186,6 +207,12 @@ pub async fn prepare(
                 work.status.total = total;
             }
         }
+        if let Some(count) = menu_count {
+            ensure!(
+                total == count && (1..=context_menu::MAX_SHELL_MENU_ITEMS).contains(&total),
+                "选区已变化或超过 Windows 菜单项数上限"
+            );
+        }
         let mut rows = Vec::with_capacity(total);
         let mut offset = 0;
         loop {
@@ -213,17 +240,19 @@ pub async fn prepare(
         if records_only {
             return Ok(rows);
         }
-        let kept = top_level(rows.iter().map(|r| r.file.clone()).collect());
-        let keys: std::collections::HashSet<_> = kept
-            .into_iter()
-            .map(|r| (r.reference.partition_id, r.reference.entry))
-            .collect();
-        rows.retain(|r| {
-            keys.contains(&(
-                r.file.reference.partition_id.clone(),
-                r.file.reference.entry.clone(),
-            ))
-        });
+        if menu_count.is_none() {
+            let kept = top_level(rows.iter().map(|r| r.file.clone()).collect());
+            let keys: std::collections::HashSet<_> = kept
+                .into_iter()
+                .map(|r| (r.reference.partition_id, r.reference.entry))
+                .collect();
+            rows.retain(|r| {
+                keys.contains(&(
+                    r.file.reference.partition_id.clone(),
+                    r.file.reference.entry.clone(),
+                ))
+            });
+        }
         let progress = shared.clone();
         let cancelled = cancel.clone();
         tokio::task::spawn_blocking(move || -> Result<Vec<PreparedTarget>> {
@@ -321,11 +350,7 @@ pub enum FileAction {
     More { x: f64, y: f64 },
 }
 
-fn finish(
-    shared: &Arc<Mutex<Work>>,
-    id: u64,
-    result: Result<String, String>,
-) -> Result<String, String> {
+fn finish<T>(shared: &Arc<Mutex<Work>>, id: u64, result: Result<T, String>) -> Result<T, String> {
     let mut work = shared.lock().unwrap_or_else(|e| e.into_inner());
     if work.status.id == id {
         work.status.phase = if work.cancel.load(Ordering::Acquire)
@@ -342,6 +367,58 @@ fn finish(
         work.status.close_requested = false;
     }
     result
+}
+
+/// Consume the validated selection on the owner's STA immediately before binding Shell objects.
+pub fn show_native_menu(
+    state: &Operations,
+    id: u64,
+    owner: usize,
+    point: MenuPoint,
+    extended: bool,
+    items: &[AppMenuItem<'_>],
+    verbs: &[&str],
+) -> Result<MenuOutcome, String> {
+    let rows = {
+        let mut work = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if work.status.id != id || work.status.phase != "ready" || work.records_only {
+            return Err("右键选区已过期".into());
+        }
+        let rows = work.targets.take().ok_or("文件选区不可用")?;
+        work.status.phase = "executing".into();
+        rows
+    };
+    let result = rows
+        .iter()
+        .map(|row| verify(row, false))
+        .collect::<Result<Vec<_>>>()
+        .and_then(|paths| context_menu::show_merged(&paths, owner, point, extended, items, verbs));
+    finish(&state.inner, id, result.map_err(|e| format!("{e:#}")))
+}
+
+pub async fn prepare_menu_directory(reference: EntryRef) -> Result<PreparedTarget> {
+    let Response::FileTarget(target) =
+        ipc::request(crate::runtime::pipe(), Action::FileDestination(reference)).await?
+    else {
+        anyhow::bail!("目录核验响应无效")
+    };
+    Ok(*target)
+}
+
+pub fn show_directory_menu(
+    target: &PreparedTarget,
+    background: bool,
+    owner: usize,
+    point: MenuPoint,
+    extended: bool,
+    items: &[AppMenuItem<'_>],
+) -> Result<MenuOutcome> {
+    let path = stashfinder_windows::file_operations::verify_menu_directory(target)?;
+    if background {
+        context_menu::show_background(&path, owner, point, extended, items)
+    } else {
+        context_menu::show_merged(&[path], owner, point, extended, items, &[])
+    }
 }
 
 async fn operation_worker(

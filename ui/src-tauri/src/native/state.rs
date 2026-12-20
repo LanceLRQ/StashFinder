@@ -2,6 +2,7 @@ use crate::preferences::{FileView, Preferences};
 use stashfinder_core::{
     assets::Asset,
     browse::{Ancestor, DirectorySort},
+    file_operations::EntryRef,
     index::{SearchHit, SearchRequest, SearchRow},
     search::{FileFilter, QueryOptions},
 };
@@ -75,6 +76,17 @@ impl Browse {
     pub fn location(&self) -> Option<&Location> {
         self.places.get(self.cursor)
     }
+    pub fn directory_reference(&self) -> Option<EntryRef> {
+        let place = self.location()?;
+        let d = self.directory.as_ref()?;
+        Some(EntryRef {
+            partition_id: place.volume.id.clone(),
+            filesystem_id: place.volume.filesystem.clone(),
+            generation: d.generation.clone(),
+            revision: d.revision.clone(),
+            entry: d.location.clone(),
+        })
+    }
     pub fn visit(&mut self, location: Location) {
         self.places.truncate(self.cursor + 1);
         self.cursor = self.places.len();
@@ -126,7 +138,7 @@ pub(super) enum Page {
     Tasks,
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) enum Selection {
     #[default]
     None,

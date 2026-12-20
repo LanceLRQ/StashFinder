@@ -1,3 +1,4 @@
+use crate::preferences::ThemeMode;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -5,7 +6,10 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, RECT},
         Graphics::{
-            Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute},
+            Dwm::{
+                DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                DwmSetWindowAttribute,
+            },
             Gdi::{
                 CLEARTYPE_QUALITY, CreateCompatibleDC, CreateFontIndirectW, CreateFontW, CreatePen,
                 CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC, DeleteObject, Ellipse,
@@ -14,18 +18,21 @@ use windows::{
                 SelectObject,
             },
         },
+        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
         UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
             Controls::{
                 SetWindowTheme, TVM_SETEXTENDEDSTYLE, TVM_SETITEMHEIGHT, TVS_EX_DOUBLEBUFFER,
                 TVS_EX_FADEINOUTEXPANDOS,
             },
             HiDpi::SystemParametersInfoForDpi,
             WindowsAndMessaging::{
-                NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SendMessageW, WM_SETFONT,
+                NONCLIENTMETRICSW, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, SendMessageW,
+                SystemParametersInfoW, WM_SETFONT,
             },
         },
     },
-    core::{PCWSTR, w},
+    core::{BOOL, PCWSTR, w},
 };
 
 /// Build a Win32 `COLORREF` (`0x00BBGGRR`) from standard RGB bytes.
@@ -33,8 +40,61 @@ pub(super) const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-/// Modern Windows 11 File Explorer inspired light palette.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Appearance {
+    Light,
+    Dark,
+    HighContrast,
+}
+
+pub(super) fn system_high_contrast() -> bool {
+    let mut info = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The output structure has the required size and is valid throughout the call.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            info.cbSize,
+            Some((&raw mut info).cast()),
+            Default::default(),
+        )
+        .is_ok()
+            && info.dwFlags.contains(HCF_HIGHCONTRASTON)
+    }
+}
+
+pub(super) fn system_dark_mode() -> bool {
+    let mut light = 1u32;
+    let mut bytes = size_of::<u32>() as u32;
+    // SAFETY: The query accepts only a DWORD and writes into a suitably sized buffer.
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut light).cast()),
+            Some(&raw mut bytes),
+        )
+        .is_ok()
+            && light == 0
+    }
+}
+
+pub(super) fn resolve_appearance(mode: ThemeMode, sys_dark: bool, sys_hc: bool) -> Appearance {
+    if sys_hc {
+        Appearance::HighContrast
+    } else if mode == ThemeMode::Dark || (mode == ThemeMode::System && sys_dark) {
+        Appearance::Dark
+    } else {
+        Appearance::Light
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Palette {
     pub tab_strip_bg: COLORREF,
     pub chrome_bg: COLORREF,
@@ -103,6 +163,112 @@ pub(super) const LIGHT: Palette = Palette {
     danger_border: rgb(0xF2, 0xBC, 0xB8),
 };
 
+pub(super) const DARK: Palette = Palette {
+    tab_strip_bg: rgb(32, 32, 32),
+    chrome_bg: rgb(44, 44, 44),
+    content_bg: rgb(25, 25, 25),
+    preview_bg: rgb(32, 32, 32),
+    input_bg: rgb(45, 45, 45),
+    border: rgb(58, 58, 58),
+    control_border: rgb(94, 94, 94),
+    control_border_hover: rgb(144, 144, 144),
+    hover_tab: rgb(55, 55, 55),
+    hover_button: rgb(61, 61, 61),
+    press_button: rgb(68, 68, 68),
+    close_hover: rgb(75, 75, 75),
+    accent: rgb(96, 205, 255),
+    accent_hover: rgb(134, 218, 255),
+    accent_press: rgb(76, 185, 235),
+    accent_soft: rgb(32, 60, 72),
+    accent_soft_border: rgb(59, 116, 142),
+    text: rgb(243, 243, 243),
+    text_muted: rgb(166, 166, 166),
+    text_disabled: rgb(143, 143, 143),
+    text_on_accent: rgb(16, 24, 28),
+    group_header_bg: rgb(39, 39, 39),
+    dupe_alt_bg: rgb(33, 38, 43),
+    track_bg: rgb(70, 70, 70),
+    success: rgb(127, 218, 142),
+    success_soft: rgb(31, 57, 37),
+    warning: rgb(255, 202, 117),
+    warning_soft: rgb(67, 49, 27),
+    danger: rgb(255, 155, 148),
+    danger_soft: rgb(67, 38, 38),
+    danger_border: rgb(151, 84, 80),
+};
+
+fn high_contrast_palette() -> Palette {
+    use windows::Win32::Graphics::Gdi::{
+        COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
+        GetSysColor,
+    };
+    // SAFETY: These are system color indices and do not require a window or device context.
+    let color = |index| COLORREF(unsafe { GetSysColor(index) });
+    let bg = color(COLOR_WINDOW);
+    let text = color(COLOR_WINDOWTEXT);
+    let accent = color(COLOR_HIGHLIGHT);
+    Palette {
+        tab_strip_bg: bg,
+        chrome_bg: bg,
+        content_bg: bg,
+        preview_bg: bg,
+        input_bg: bg,
+        border: text,
+        control_border: text,
+        control_border_hover: text,
+        hover_tab: bg,
+        hover_button: bg,
+        press_button: bg,
+        close_hover: bg,
+        accent,
+        accent_hover: accent,
+        accent_press: accent,
+        accent_soft: bg,
+        accent_soft_border: text,
+        text,
+        text_muted: text,
+        text_disabled: color(COLOR_GRAYTEXT),
+        text_on_accent: color(COLOR_HIGHLIGHTTEXT),
+        group_header_bg: bg,
+        dupe_alt_bg: bg,
+        track_bg: bg,
+        success: text,
+        success_soft: bg,
+        warning: text,
+        warning_soft: bg,
+        danger: text,
+        danger_soft: bg,
+        danger_border: text,
+    }
+}
+
+impl Appearance {
+    pub fn current(mode: ThemeMode) -> Self {
+        resolve_appearance(mode, system_dark_mode(), system_high_contrast())
+    }
+
+    fn palette(self) -> Palette {
+        match self {
+            Self::Light => LIGHT,
+            Self::Dark => DARK,
+            Self::HighContrast => high_contrast_palette(),
+        }
+    }
+}
+
+impl Palette {
+    fn brushes(self) -> [HBRUSH; 4] {
+        // SAFETY: Each brush is owned by Theme and released after replacement or on drop.
+        [
+            self.tab_strip_bg,
+            self.chrome_bg,
+            self.content_bg,
+            self.input_bg,
+        ]
+        .map(|color| unsafe { CreateSolidBrush(color) })
+    }
+}
+
 /// Shared glyph table using Segoe Fluent Icons / Segoe MDL2 Assets with clean Unicode fallbacks.
 #[derive(Clone, Copy)]
 pub(super) struct Glyphs {
@@ -159,6 +325,7 @@ impl Glyphs {
 
 /// Owned DPI-scaled GDI fonts and solid brushes for the native workspace.
 pub(super) struct Theme {
+    pub appearance: Appearance,
     pub palette: Palette,
     pub dpi: u32,
     pub regular: HFONT,
@@ -171,24 +338,17 @@ pub(super) struct Theme {
     pub tab_strip_brush: HBRUSH,
     pub chrome_brush: HBRUSH,
     pub content_brush: HBRUSH,
-    pub preview_brush: HBRUSH,
+    pub input_brush: HBRUSH,
 }
 
 impl Theme {
-    pub fn new(dpi: u32) -> Self {
+    pub fn new(dpi: u32, appearance: Appearance) -> Self {
         let dpi = dpi.max(96);
-        let palette = LIGHT;
+        let palette = appearance.palette();
         let (regular, semibold, title, small, icon, icon_small, has_icon) = create_fonts(dpi);
-        // SAFETY: Solid brushes are lightweight GDI objects freed in Drop.
-        let (tab_strip_brush, chrome_brush, content_brush, preview_brush) = unsafe {
-            (
-                CreateSolidBrush(palette.tab_strip_bg),
-                CreateSolidBrush(palette.chrome_bg),
-                CreateSolidBrush(palette.content_bg),
-                CreateSolidBrush(palette.preview_bg),
-            )
-        };
+        let [tab_strip_brush, chrome_brush, content_brush, input_brush] = palette.brushes();
         Self {
+            appearance,
             palette,
             dpi,
             regular,
@@ -203,8 +363,26 @@ impl Theme {
             tab_strip_brush,
             chrome_brush,
             content_brush,
-            preview_brush,
+            input_brush,
         }
+    }
+
+    pub fn update_appearance(&mut self, appearance: Appearance) -> bool {
+        let palette = appearance.palette();
+        if self.appearance == appearance && self.palette == palette {
+            return false;
+        }
+        let brushes = palette.brushes();
+        self.delete_brushes();
+        [
+            self.tab_strip_brush,
+            self.chrome_brush,
+            self.content_brush,
+            self.input_brush,
+        ] = brushes;
+        self.appearance = appearance;
+        self.palette = palette;
+        true
     }
 
     pub fn update_dpi(&mut self, dpi: u32) -> bool {
@@ -244,24 +422,28 @@ impl Theme {
             }
         }
     }
-}
 
-impl Drop for Theme {
-    fn drop(&mut self) {
-        self.delete_fonts();
-        // SAFETY: All HBRUSH handles were created by `CreateSolidBrush` in `Theme::new`.
+    fn delete_brushes(&self) {
+        // SAFETY: These brushes belong to Theme and are released on the UI thread.
         unsafe {
             for brush in [
                 self.tab_strip_brush,
                 self.chrome_brush,
                 self.content_brush,
-                self.preview_brush,
+                self.input_brush,
             ] {
                 if !brush.is_invalid() {
                     let _ = DeleteObject(brush.into());
                 }
             }
         }
+    }
+}
+
+impl Drop for Theme {
+    fn drop(&mut self) {
+        self.delete_fonts();
+        self.delete_brushes();
     }
 }
 
@@ -481,12 +663,44 @@ pub(super) fn set_font(hwnd: HWND, font: HFONT) {
 }
 
 pub(super) fn apply_explorer_theme(hwnd: HWND) {
-    // SAFETY: Standard UxTheme call on a live control belonging to this thread.
-    let _ = unsafe { SetWindowTheme(hwnd, w!("Explorer"), PCWSTR::null()) };
+    if !system_high_contrast() {
+        apply_control_theme(hwnd, Appearance::Light);
+    }
+}
+
+pub(super) fn apply_control_theme(hwnd: HWND, appearance: Appearance) {
+    // SAFETY: Clearing the app name restores the control's default Windows visual style.
+    unsafe {
+        let style = match appearance {
+            Appearance::Light => w!("Explorer"),
+            Appearance::Dark => w!("DarkMode_Explorer"),
+            Appearance::HighContrast => PCWSTR::null(),
+        };
+        if SetWindowTheme(hwnd, style, PCWSTR::null()).is_err() && appearance == Appearance::Dark {
+            let _ = SetWindowTheme(hwnd, w!("Explorer"), PCWSTR::null());
+        }
+    }
+}
+
+pub(super) fn apply_list_theme(hwnd: HWND, appearance: Appearance, palette: Palette) {
+    use super::controls::{
+        LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, send,
+    };
+    apply_control_theme(hwnd, appearance);
+    let header = HWND(send(hwnd, LVM_GETHEADER, 0, 0) as *mut _);
+    if !header.is_invalid() {
+        apply_control_theme(header, appearance);
+    }
+    for (msg, color) in [
+        (LVM_SETBKCOLOR, palette.content_bg),
+        (LVM_SETTEXTBKCOLOR, palette.content_bg),
+        (LVM_SETTEXTCOLOR, palette.text),
+    ] {
+        send(hwnd, msg, 0, color.0 as isize);
+    }
 }
 
 pub(super) fn configure_tree(tree: HWND, dpi: u32) {
-    apply_explorer_theme(tree);
     let ex = TVS_EX_DOUBLEBUFFER | TVS_EX_FADEINOUTEXPANDOS;
     let item_height = (28 * dpi as i32 / 96).max(22);
     // SAFETY: Sends standard TreeView extended style and row height messages to our live tree.
@@ -506,10 +720,17 @@ pub(super) fn configure_tree(tree: HWND, dpi: u32) {
     }
 }
 
-pub(super) fn apply_dwm_chrome(hwnd: HWND, caption_color: COLORREF) {
-    let color = caption_color.0;
-    // SAFETY: `DWMWA_CAPTION_COLOR` expects a `COLORREF` (`u32`). Ignored gracefully on Windows 10.
+pub(super) fn apply_dwm_chrome(hwnd: HWND, caption_color: Option<COLORREF>, dark: bool) {
+    let color = caption_color.map_or(DWMWA_COLOR_DEFAULT, |c| c.0);
+    let dark = BOOL::from(dark);
+    // SAFETY: Each value matches the attribute's documented type. Older DWM versions may decline it.
     unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            size_of::<BOOL>() as u32,
+        );
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_CAPTION_COLOR,
@@ -628,6 +849,16 @@ pub(super) struct LayoutPrefs {
     path: PathBuf,
     pub tree_width: i32,
     pub preview_width: i32,
+    #[serde(default)]
+    pub window_x: Option<i32>,
+    #[serde(default)]
+    pub window_y: Option<i32>,
+    #[serde(default)]
+    pub window_width: Option<i32>,
+    #[serde(default)]
+    pub window_height: Option<i32>,
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 pub(super) const DEFAULT_TREE_WIDTH: i32 = 228;
@@ -644,11 +875,27 @@ impl Default for LayoutPrefs {
             path: PathBuf::new(),
             tree_width: DEFAULT_TREE_WIDTH,
             preview_width: DEFAULT_PREVIEW_WIDTH,
+            window_x: None,
+            window_y: None,
+            window_width: None,
+            window_height: None,
+            maximized: false,
         }
     }
 }
 
 impl LayoutPrefs {
+    pub fn window_rect(&self) -> Option<RECT> {
+        let left = self.window_x?;
+        let top = self.window_y?;
+        Some(RECT {
+            left,
+            top,
+            right: left.saturating_add(self.window_width?),
+            bottom: top.saturating_add(self.window_height?),
+        })
+    }
+
     pub fn load(config: &Path) -> Self {
         let path = config.join("native-layout.json");
         let mut prefs = std::fs::read(&path)
@@ -671,6 +918,35 @@ impl LayoutPrefs {
         file.write_all(&serde_json::to_vec(self)?)?;
         file.persist(&self.path)?;
         Ok(())
+    }
+}
+
+pub(super) fn scale_px(logical: i32, dpi: u32) -> i32 {
+    (f64::from(logical) * f64::from(dpi) / 96.0).round() as i32
+}
+
+pub(super) fn unscale_px(physical: i32, dpi: u32) -> i32 {
+    (f64::from(physical) * 96.0 / f64::from(dpi.max(1))).round() as i32
+}
+
+pub(super) fn clamp_window_rect(desired: RECT, work_area: RECT, min_w: i32, min_h: i32) -> RECT {
+    let width = desired
+        .right
+        .saturating_sub(desired.left)
+        .max(min_w)
+        .min(work_area.right - work_area.left);
+    let height = desired
+        .bottom
+        .saturating_sub(desired.top)
+        .max(min_h)
+        .min(work_area.bottom - work_area.top);
+    let left = desired.left.clamp(work_area.left, work_area.right - width);
+    let top = desired.top.clamp(work_area.top, work_area.bottom - height);
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
     }
 }
 
@@ -723,6 +999,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn contrast_overrides_all_modes_and_only_system_follows_dark_setting() {
+        for dark in [false, true] {
+            for (mode, expected) in [
+                (
+                    ThemeMode::System,
+                    if dark {
+                        Appearance::Dark
+                    } else {
+                        Appearance::Light
+                    },
+                ),
+                (ThemeMode::Light, Appearance::Light),
+                (ThemeMode::Dark, Appearance::Dark),
+            ] {
+                assert_eq!(
+                    resolve_appearance(mode, dark, true),
+                    Appearance::HighContrast
+                );
+                assert_eq!(resolve_appearance(mode, dark, false), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn dpi_sizes_round_to_nearest_and_preserve_logical_widths() {
+        assert_eq!(scale_px(18, 120), 23);
+        assert_eq!(scale_px(160, 144), 240);
+        for dpi in [96, 120, 144, 168, 192, 288] {
+            for width in [0, 1, 18, 77, 202, 401] {
+                assert_eq!(unscale_px(scale_px(width, dpi), dpi), width);
+            }
+        }
+    }
+
+    #[test]
+    fn restored_window_fits_the_monitor_work_area() {
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let work = rect(-800, 40, 0, 600);
+        for (desired, expected) in [
+            (rect(-600, 90, -200, 370), rect(-600, 90, -200, 370)),
+            (rect(-2000, -300, -1600, -20), rect(-800, 40, -400, 320)),
+            (rect(200, 500, 1800, 1500), work),
+            (rect(-10, 530, -9, 531), rect(-320, 400, 0, 600)),
+        ] {
+            assert_eq!(clamp_window_rect(desired, work, 320, 200), expected);
+        }
+        assert_eq!(clamp_window_rect(work, work, 900, 700), work);
+    }
+
+    #[test]
     fn pane_widths_respect_bounds_and_preserve_center_list_space() {
         let (tree, preview) = clamp_pane_widths(1280, true, true, 240, 320, 5);
         assert_eq!((tree, preview), (240, 320));
@@ -743,15 +1074,28 @@ mod tests {
     #[test]
     fn layout_prefs_round_trip_and_clamp_out_of_range_values() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("native-layout.json"),
+            r#"{"tree_width":238,"preview_width":325}"#,
+        )
+        .unwrap();
         let mut prefs = LayoutPrefs::load(dir.path());
-        assert_eq!(prefs.tree_width, DEFAULT_TREE_WIDTH);
-        assert_eq!(prefs.preview_width, DEFAULT_PREVIEW_WIDTH);
+        assert_eq!((prefs.tree_width, prefs.preview_width), (238, 325));
+        assert_eq!(prefs.window_rect(), None);
+        assert!(!prefs.maximized);
 
+        prefs.window_x = Some(-1024);
+        prefs.window_y = Some(72);
+        prefs.window_width = Some(820);
+        prefs.window_height = Some(600);
+        prefs.maximized = true;
         prefs.tree_width = 300;
         prefs.preview_width = 360;
         prefs.save().unwrap();
 
         let reloaded = LayoutPrefs::load(dir.path());
+        assert_eq!(reloaded, prefs);
+        assert_eq!(reloaded.window_rect().unwrap().right, -204);
         assert_eq!(reloaded.tree_width, 300);
         assert_eq!(reloaded.preview_width, 360);
     }

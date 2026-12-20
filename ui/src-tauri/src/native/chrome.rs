@@ -187,6 +187,161 @@ pub(super) fn install_flat_button(
     Ok(())
 }
 
+pub(super) fn draw_dark_header(theme: &Theme, draw: &NMCUSTOMDRAW) -> LRESULT {
+    let p = theme.palette;
+    let header = draw.hdr.hwndFrom;
+    let dc = draw.hdc;
+    if draw.dwDrawStage == CDDS_PREPAINT {
+        return LRESULT((CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize);
+    }
+    if draw.dwDrawStage == CDDS_POSTPAINT {
+        let count = send(header, HDM_GETITEMCOUNT, 0, 0);
+        let mut tail = draw.rc;
+        if count > 0 {
+            let last = send(header, HDM_ORDERTOINDEX, count as usize - 1, 0);
+            let mut item = RECT::default();
+            if send(
+                header,
+                HDM_GETITEMRECT,
+                last as usize,
+                (&raw mut item) as isize,
+            ) != 0
+            {
+                tail.left = tail.left.max(item.right);
+            }
+        }
+        if tail.left < tail.right {
+            fill_solid(dc, tail, p.chrome_bg);
+        }
+    }
+    if draw.dwDrawStage != CDDS_ITEMPREPAINT {
+        return LRESULT(CDRF_DODEFAULT as isize);
+    }
+    let mut title = [0u16; 128];
+    let mut item = HDITEMW {
+        mask: HDI_TEXT | HDI_FORMAT,
+        pszText: PWSTR(title.as_mut_ptr()),
+        cchTextMax: title.len() as i32,
+        ..Default::default()
+    };
+    if send(
+        header,
+        HDM_GETITEMW,
+        draw.dwItemSpec,
+        (&raw mut item) as isize,
+    ) == 0
+    {
+        return LRESULT(CDRF_DODEFAULT as isize);
+    }
+    let mut rect = draw.rc;
+    let bg = if draw.uItemState.contains(CDIS_SELECTED) {
+        p.press_button
+    } else if draw.uItemState.contains(CDIS_HOT) {
+        p.hover_button
+    } else {
+        p.chrome_bg
+    };
+    fill_solid(dc, rect, bg);
+    draw_line(
+        dc,
+        rect.right - 1,
+        rect.top,
+        rect.right - 1,
+        rect.bottom,
+        p.border,
+    );
+    let pad = scale_px(6, theme.dpi);
+    rect.left += pad;
+    rect.right -= pad;
+    if item.fmt.0 & (HDF_SORTUP.0 | HDF_SORTDOWN.0) != 0 {
+        let mut arrow = rect;
+        arrow.left = (arrow.right - 2 * pad).max(rect.left);
+        rect.right = arrow.left;
+        draw_text(
+            dc,
+            theme.small,
+            if item.fmt.0 & HDF_SORTUP.0 != 0 {
+                "▴"
+            } else {
+                "▾"
+            },
+            arrow,
+            p.text_muted,
+            (DT_VCENTER | DT_CENTER | DT_SINGLELINE).0,
+        );
+    }
+    let len = title.iter().position(|&c| c == 0).unwrap_or(title.len());
+    draw_text(
+        dc,
+        theme.regular,
+        &String::from_utf16_lossy(&title[..len]),
+        rect,
+        p.text,
+        (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0,
+    );
+    LRESULT(CDRF_SKIPDEFAULT as isize)
+}
+
+pub(super) unsafe extern "system" fn status_proc(
+    hwnd: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    if matches!(message, WM_PAINT | WM_ERASEBKGND)
+        && let Some(app) = DESKTOP.with(|d| d.borrow().clone())
+        && app.theme.borrow().appearance == Appearance::Dark
+    {
+        if message == WM_ERASEBKGND {
+            return LRESULT(1);
+        }
+        with_double_buffer(hwnd, |dc, rect| {
+            let theme = app.theme.borrow();
+            let p = theme.palette;
+            fill_solid(dc, rect, p.chrome_bg);
+            draw_line(dc, rect.left, rect.top, rect.right, rect.top, p.border);
+            let padding = scale_px(6, theme.dpi);
+            for (index, label) in [&app.status_left, &app.status_right]
+                .into_iter()
+                .enumerate()
+            {
+                let mut part = RECT::default();
+                if send(hwnd, SB_GETRECT, index, (&raw mut part) as isize) != 0 {
+                    part.left += padding;
+                    part.right -= padding;
+                    draw_text(
+                        dc,
+                        theme.small,
+                        &label.borrow(),
+                        part,
+                        p.text,
+                        (DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX).0,
+                    );
+                }
+            }
+            // SAFETY: Query the live owner to match the native resize grip's visibility.
+            if !unsafe { IsZoomed(app.hwnd) }.as_bool() {
+                for offset in [4, 8, 12] {
+                    let offset = scale_px(offset, theme.dpi);
+                    draw_line(
+                        dc,
+                        rect.right - offset,
+                        rect.bottom - 2,
+                        rect.right - 2,
+                        rect.bottom - offset,
+                        p.control_border,
+                    );
+                }
+            }
+        });
+        return LRESULT(0);
+    }
+    // SAFETY: Preserve native behavior for status messages, accessibility, and system contrast.
+    unsafe { DefSubclassProc(hwnd, message, w, l) }
+}
+
 pub(super) fn invalidate(hwnd: HWND) {
     // SAFETY: Invalidating a child control on the UI thread requests a clean repaint.
     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
@@ -940,7 +1095,11 @@ fn paint_single_tab(
         right: (tab_rect.left + px(26)).min(tab_rect.right),
         bottom: tab_rect.bottom - px(1),
     };
-    let icon_color = if item.active { p.accent } else { p.text_muted };
+    let icon_color = if item.active && theme.appearance != Appearance::HighContrast {
+        p.accent
+    } else {
+        p.text_muted
+    };
     draw_text(
         dc,
         theme.icon,
@@ -1579,6 +1738,12 @@ unsafe extern "system" fn flat_button_proc(
         }
         WM_PAINT => {
             if let Some(app) = DESKTOP.with(|d| d.borrow().clone()) {
+                if app.theme.borrow().appearance == Appearance::HighContrast
+                    && data.kind != ButtonKind::IconOnly
+                {
+                    // SAFETY: Let the original BUTTON paint the system's focus and selection colors.
+                    return unsafe { DefSubclassProc(hwnd, message, w, l) };
+                }
                 with_double_buffer(hwnd, |dc, rect| {
                     paint_flat_button(&app, hwnd, data, dc, rect)
                 });
