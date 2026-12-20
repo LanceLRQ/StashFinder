@@ -304,9 +304,13 @@ impl Indexes {
     }
     pub fn search(&self, request: SearchRequest, snapshot: &Snapshot) -> Result<u64> {
         ensure!(
-            snapshot.error.is_none(),
+            snapshot.error.is_none() || snapshot.discovery_failed,
             "资产目录不可用：{}",
             snapshot.error.as_deref().unwrap_or_default()
+        );
+        ensure!(
+            !request.options.online_only || !snapshot.discovery_failed,
+            "设备发现失败，无法确认在线分区，请刷新设备或取消仅在线筛选"
         );
         ensure!(
             !snapshot.busy || !snapshot.assets.is_empty(),

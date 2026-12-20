@@ -56,6 +56,8 @@ impl Assets {
                     Work::Foreground(action) => action,
                     Work::BackgroundRefresh => Action::Refresh,
                 };
+                let mut discovery_failed = false;
+                let mut probe = || discover().inspect_err(|_| discovery_failed = true);
                 let result = (|| -> Result<()> {
                     let db = catalog
                         .as_mut()
@@ -63,7 +65,7 @@ impl Assets {
                     match &action {
                         Action::Refresh => {
                             db.cleanup_removed()?;
-                            let found = discover()?;
+                            let found = probe()?;
                             observations = found;
                             discovered = true;
                         }
@@ -88,7 +90,7 @@ impl Assets {
                                 !selected.weak || *allow_weak,
                                 "身份信息不足，需要单独确认按新分区登记"
                             );
-                            let fresh = discover()?;
+                            let fresh = probe()?;
                             let current = fresh
                                 .iter()
                                 .find(|o| o.candidate_id == *candidate_id)
@@ -132,7 +134,7 @@ impl Assets {
                             candidate_id,
                             ..
                         } => {
-                            let fresh = discover()?;
+                            let fresh = probe()?;
                             let current = fresh
                                 .iter()
                                 .find(|o| o.candidate_id == *candidate_id)
@@ -143,6 +145,7 @@ impl Assets {
                             );
                             db.retry(partition_id, current)?;
                             observations = fresh;
+                            discovered = true;
                         }
                         Action::Rename { partition_id, name } => db.rename(partition_id, name)?,
                         Action::Unregister { partition_id } => db.remove(partition_id)?,
@@ -150,7 +153,10 @@ impl Assets {
                     }
                     Ok(())
                 })();
-                let discovery_failed = matches!(action, Action::Refresh) && result.is_err();
+                if discovery_failed {
+                    observations.clear();
+                    discovered = false;
+                }
                 let built = catalog
                     .as_mut()
                     .map_err(|e| anyhow::anyhow!("{e:#}"))
@@ -158,7 +164,7 @@ impl Assets {
                         build_snapshot(
                             db,
                             &observations,
-                            discovered && !discovery_failed,
+                            discovered,
                             matches!(
                                 action,
                                 Action::Refresh | Action::Register { .. } | Action::Retry { .. }
@@ -166,13 +172,19 @@ impl Assets {
                         )
                     });
                 let mut next = match built {
-                    Ok(s) => s,
+                    Ok(s) => Snapshot {
+                        discovery_failed,
+                        ..s
+                    },
                     Err(error) => Snapshot {
                         error: Some(format!("{error:#}")),
+                        discovery_failed: false,
                         ..before.clone()
                     },
                 };
-                if let Err(error) = result {
+                if next.error.is_none()
+                    && let Err(error) = result
+                {
                     next.error = Some(format!("{error:#}"));
                 }
                 {

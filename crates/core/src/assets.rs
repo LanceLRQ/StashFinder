@@ -198,6 +198,9 @@ pub struct Snapshot {
     pub version: u64,
     pub busy: bool,
     pub error: Option<String>,
+    /// Only a successful catalog read may qualify a discovery error for local search.
+    #[serde(skip)]
+    pub discovery_failed: bool,
     pub assets: Vec<Asset>,
     pub candidates: Vec<Candidate>,
 }

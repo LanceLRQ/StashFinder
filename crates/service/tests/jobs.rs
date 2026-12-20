@@ -136,6 +136,83 @@ fn offline_search_survives_worker_restart_and_rejects_unregistered_scans() {
 }
 
 #[test]
+fn discovery_failure_keeps_local_results_without_reusing_a_mount() {
+    use stashfinder_core::Action;
+    use stashfinder_service::assets::Assets;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::open(temp.path()).unwrap();
+    let mut device = indexed_asset(&mut catalog, "Disk", "needle.txt")
+        .registration
+        .observation;
+    device.mounts.push("X:\\".into());
+    drop(catalog);
+    let mut attempt = 0;
+    let assets = Assets::start(temp.path().into(), move || {
+        attempt += 1;
+        match attempt {
+            1 => Ok(vec![device.clone()]),
+            2 => anyhow::bail!("device discovery failed"),
+            _ => Ok(vec![]),
+        }
+    });
+    let jobs = Indexes::start(temp.path().into());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for connection in ["online", "unconfirmed", "offline"] {
+        if connection != "online" {
+            assets.submit(Action::Refresh).unwrap();
+        }
+        let snapshot = loop {
+            let state = assets.snapshot();
+            if !state.busy {
+                break state;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(snapshot.error.is_some(), connection == "unconfirmed");
+        let mut request = SearchRequest {
+            replaces: None,
+            filesystem_id: None,
+            text: "needle".into(),
+            names_only: false,
+            partitions: vec![],
+            options: Default::default(),
+        };
+        let id = jobs.search(request.clone(), &snapshot).unwrap();
+        let row = loop {
+            let page = jobs.page(id, 0).unwrap();
+            if page.done {
+                assert_eq!(page.total, 1);
+                break page.row.unwrap();
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(row.connection, connection);
+        assert_eq!(row.mounts.is_empty(), connection != "online");
+        assert_eq!(row.file.path, "needle.txt");
+        if connection == "unconfirmed" {
+            use stashfinder_core::file_operations::{SelectionOrigin, record_text};
+            request.options.online_only = true;
+            assert!(jobs.search(request, &snapshot).is_err());
+            let origin = SelectionOrigin::Search {
+                id,
+                range: Some([0, 0]),
+            };
+            assert!(jobs.selection_begin(origin.clone(), &snapshot).is_err());
+            let selection = jobs.selection_begin_records(origin, &snapshot).unwrap();
+            assert_eq!(jobs.selection_seal(selection).unwrap(), 1);
+            let records = jobs.selection_page(selection, 0, &snapshot).unwrap();
+            assert_eq!(
+                String::from_utf16(&record_text(&records.rows, false)).unwrap(),
+                "Disk / needle.txt"
+            );
+        }
+    }
+}
+
+#[test]
 fn catalog_error_is_not_reported_as_an_empty_search() {
     let temp = tempfile::tempdir().unwrap();
     let jobs = Indexes::start(temp.path().into());
@@ -186,9 +263,9 @@ fn indexed_asset(catalog: &mut Catalog, name: &str, filename: &str) -> Asset {
     catalog.finish(&registered.partition_id).unwrap();
     let mut db = Volume::open(&catalog.volume_path(&registered.filesystem_id).unwrap()).unwrap();
     let g = db.begin_generation().unwrap();
-    let objects = [(1, "folder", None), (2, "file", Some(7))].map(|(id, kind, size)| Object {
+    let objects = [(1u64, "folder", None), (2, "file", Some(7))].map(|(id, kind, size)| Object {
         identity: None,
-        id: vec![id],
+        id: id.to_le_bytes().to_vec(),
         source: "ntfs64".into(),
         kind: kind.into(),
         size,
@@ -199,13 +276,13 @@ fn indexed_asset(catalog: &mut Catalog, name: &str, filename: &str) -> Asset {
     let entries = [
         Entry {
             id: vec![1],
-            object: vec![1],
+            object: objects[0].id.clone(),
             parent: None,
             name: vec![92],
         },
         Entry {
             id: vec![2],
-            object: vec![2],
+            object: objects[1].id.clone(),
             parent: Some(vec![1]),
             name: filename.encode_utf16().collect(),
         },
