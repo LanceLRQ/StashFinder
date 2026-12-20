@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use stashfinder_core::{
-    MAX_FRAME,
+    PAGE_BUDGET,
     assets::{Asset, IdentityMatch, Snapshot},
     index::{IndexMode, IndexStatus},
     tasks::{PartitionIndex, TASK_SNAPSHOT_EXPIRED, Task, TaskOverviewPage, TaskOverviewRow},
@@ -480,7 +480,7 @@ impl Runner {
                 .skip(offset)
             {
                 let mut bytes = serde_json::to_vec(&row)?.len() + 1;
-                if bytes > MAX_FRAME - 512
+                if bytes > PAGE_BUDGET - 512
                     && let TaskOverviewRow::Task(task) = &mut row
                     && let Some(error) = &mut task.error
                 {
@@ -489,7 +489,7 @@ impl Runner {
                     bytes = serde_json::to_vec(&row)?.len() + 1;
                 }
                 size += bytes;
-                if size > MAX_FRAME - 512 {
+                if size > PAGE_BUDGET - 512 {
                     break;
                 }
                 rows.push(row);

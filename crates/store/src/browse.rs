@@ -2,7 +2,7 @@ use crate::search::{decode_name, decode_time, decode_time_value, extension};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, functions::FunctionFlags, params};
 use stashfinder_core::{
-    MAX_FRAME,
+    PAGE_BUDGET,
     browse::*,
     index::SearchRow,
     search::{FileFilter, Record},
@@ -157,6 +157,7 @@ pub fn read(path: &Path, request: &DirectoryRequest) -> Result<DirectoryPage> {
         ensure!(kind == "folder", "所选条目不是目录");
         ancestors.push(Ancestor {
             entry: id,
+            location_prefix: None,
             name: decode_name(&name)?,
         });
         next = parent;
@@ -188,8 +189,11 @@ pub fn read(path: &Path, request: &DirectoryRequest) -> Result<DirectoryPage> {
         indexed_at: completed.map(u64::try_from).transpose()?,
         needs_validation: phase != "ready" || latest != Some(generation),
     };
-    let mut bytes = serde_json::to_vec(&page)?.len();
-    ensure!(bytes < MAX_FRAME - 256, "目录路径超过单页传输上限");
+    let mut bytes = if page.ancestors.iter().map(|a| a.entry.len()).sum::<usize>() >= PAGE_BUDGET {
+        PAGE_BUDGET
+    } else {
+        serde_json::to_vec(&page)?.len()
+    };
     let field = match request.sort.field {
         DirectorySortField::Name | DirectorySortField::Path => "sf_name(p.name)",
         DirectorySortField::Size => "o.size IS NULL, o.size",
@@ -231,8 +235,9 @@ pub fn read(path: &Path, request: &DirectoryRequest) -> Result<DirectoryPage> {
             attributes: row.get(7)?,
         };
         let size = serde_json::to_vec(&entry)?.len() + 1;
-        if page.entries.len() == 100 || bytes + size >= MAX_FRAME - 256 {
-            ensure!(!page.entries.is_empty(), "目录条目超过单页传输上限");
+        if page.entries.len() == 100
+            || (!page.entries.is_empty() && bytes + size >= PAGE_BUDGET - 256)
+        {
             page.next = Some(request.offset + page.entries.len() as u32);
             break;
         }

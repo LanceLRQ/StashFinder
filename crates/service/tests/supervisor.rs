@@ -1,4 +1,4 @@
-use stashfinder_core::{MAX_FRAME, assets::*, index::IndexMode, tasks::TaskOverviewRow};
+use stashfinder_core::{PAGE_BUDGET, assets::*, index::IndexMode, tasks::TaskOverviewRow};
 use stashfinder_service::{index::Source, supervisor::Runner};
 use stashfinder_store::catalog::Catalog;
 use stashfinder_windows::ntfs::{DirectoryEntry, Journal, NativeObject, UsnPage, UsnRecord};
@@ -806,7 +806,7 @@ fn overview_batches_actionable_tasks_within_the_frame_limit() {
     let version = page.version.clone();
     let mut count = 0;
     loop {
-        assert!(serde_json::to_vec(&page).unwrap().len() < MAX_FRAME - 128);
+        assert!(serde_json::to_vec(&page).unwrap().len() < PAGE_BUDGET - 128);
         for row in &page.rows {
             if let TaskOverviewRow::Task(task) = row {
                 let error = task.error.as_deref().unwrap();

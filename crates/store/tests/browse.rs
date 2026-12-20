@@ -381,7 +381,7 @@ fn paginates_without_losing_children_and_bounds_the_wire_response() {
     let mut count = 0;
     loop {
         let page = browse::read(&path, &req).unwrap();
-        assert!(serde_json::to_vec(&page).unwrap().len() < stashfinder_core::MAX_FRAME - 128);
+        assert!(serde_json::to_vec(&page).unwrap().len() < stashfinder_core::PAGE_BUDGET - 128);
         count += page.entries.len();
         req.generation = Some(page.generation);
         req.revision = Some(page.revision);

@@ -347,7 +347,17 @@ pub async fn serve_runtime(
     }
 }
 
-async fn send_reply(pipe: &mut NamedPipeServer, id: u64, body: Response) -> Result<()> {
+async fn send_reply(pipe: &mut NamedPipeServer, id: u64, mut body: Response) -> Result<()> {
+    if let Response::Directory(page) = &mut body {
+        // Scan IDs repeat every preceding path component. Send exact byte prefixes
+        // once, without reconstructing IDs from potentially escaped display names.
+        for ancestor in &mut page.ancestors {
+            if ancestor.entry.len() > 32 && page.location.starts_with(&ancestor.entry) {
+                ancestor.location_prefix = Some(ancestor.entry.len());
+                ancestor.entry.clear();
+            }
+        }
+    }
     let mut response = Reply {
         version: PROTOCOL_VERSION,
         id,

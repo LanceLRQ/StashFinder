@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use stashfinder_core::{Action, MAX_FRAME, Response, file_operations::*};
+use stashfinder_core::{Action, PAGE_BUDGET, Response, file_operations::*};
 use stashfinder_windows::{
     context_menu::{self, AppMenuItem, MenuOutcome, MenuPoint},
     file_operations::verify,
@@ -57,18 +57,17 @@ pub struct Operations {
 fn entry_chunks(entries: Vec<Vec<u8>>) -> Result<Vec<SelectionChunk>> {
     let mut chunks = Vec::new();
     let mut current = Vec::new();
+    let mut bytes = 2;
     for entry in entries {
         ensure!(!entry.is_empty(), "条目标识为空");
-        ensure!(
-            serde_json::to_vec(&entry)?.len() < MAX_FRAME - 1024,
-            "单个条目标识超过通信上限"
-        );
-        current.push(entry);
-        if serde_json::to_vec(&current)?.len() >= MAX_FRAME - 1024 {
-            let last = current.pop().context("缺少条目")?;
+        ensure!(entry.len() <= 65_534, "单个条目标识超过通信上限");
+        let size = serde_json::to_vec(&entry)?.len() + 1;
+        if !current.is_empty() && bytes + size >= PAGE_BUDGET - 1024 {
             chunks.push(SelectionChunk::Entries(std::mem::take(&mut current)));
-            current.push(last);
+            bytes = 2;
         }
+        bytes += size;
+        current.push(entry);
     }
     if !current.is_empty() {
         chunks.push(SelectionChunk::Entries(current));
@@ -728,13 +727,22 @@ mod tests {
         let chunks = entry_chunks(entries.clone()).unwrap();
         let mut actual = Vec::new();
         for chunk in chunks {
-            assert!(serde_json::to_vec(&chunk).unwrap().len() < stashfinder_core::MAX_FRAME - 512);
+            assert!(serde_json::to_vec(&chunk).unwrap().len() < PAGE_BUDGET - 512);
             if let SelectionChunk::Entries(rows) = chunk {
                 actual.extend(rows);
             }
         }
         assert_eq!(actual, entries);
-        assert!(entry_chunks(vec![vec![255; stashfinder_core::MAX_FRAME]]).is_err());
+        let entries = vec![vec![1], vec![255; 65_534], vec![2]];
+        let parts = entry_chunks(entries.clone()).unwrap();
+        assert_eq!(parts.len(), 3);
+        for (chunk, entry) in parts.into_iter().zip(entries) {
+            let SelectionChunk::Entries(rows) = chunk else {
+                panic!("expected entries")
+            };
+            assert_eq!(rows, vec![entry]);
+        }
+        assert!(entry_chunks(vec![vec![255; 65_535]]).is_err());
     }
     #[tokio::test]
     async fn cancelling_a_windows_dialog_returns_a_cancelled_report_without_a_false_error() {

@@ -461,7 +461,7 @@ fn selection_pages_are_bounded_by_encoded_bytes_without_losing_rows() {
     let mut refs = std::collections::HashSet::new();
     loop {
         let page = jobs.selection_page(id, offset, &snapshot).unwrap();
-        assert!(serde_json::to_vec(&page).unwrap().len() < stashfinder_core::MAX_FRAME - 128);
+        assert!(serde_json::to_vec(&page).unwrap().len() < stashfinder_core::PAGE_BUDGET - 128);
         assert!(page.rows.len() < 32);
         for row in page.rows {
             assert!(refs.insert(row.file.reference.entry));

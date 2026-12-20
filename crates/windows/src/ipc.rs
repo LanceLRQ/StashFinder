@@ -196,6 +196,15 @@ pub async fn request(name: &str, action: Action) -> Result<Response> {
         ensure!(response.id == request.id, "后台响应的请求编号不匹配");
         match response.body {
             Response::Error(message) => anyhow::bail!(message),
+            Response::Directory(mut page) => {
+                for ancestor in &mut page.ancestors {
+                    if let Some(len) = ancestor.location_prefix.take() {
+                        let entry = page.location.get(..len).context("目录父项标识无效")?;
+                        ancestor.entry.extend_from_slice(entry);
+                    }
+                }
+                Ok(Response::Directory(page))
+            }
             body => Ok(body),
         }
     })

@@ -140,16 +140,9 @@ async fn unavailable_service_has_a_bounded_wait() {
     assert!(start.elapsed().as_secs() < 5);
 }
 
-#[tokio::test]
-async fn rename_over_real_pipe_survives_process_termination_and_restart() {
-    use stashfinder_core::{
-        Action, SEARCH_SNAPSHOT_EXPIRED, assets::*, file_operations::SelectionOrigin,
-    };
-    use stashfinder_store::catalog::Catalog;
-    use stashfinder_windows::ipc::{request, snapshot};
-    let data = tempfile::tempdir().unwrap();
-    let mut catalog = Catalog::open(data.path()).unwrap();
-    let observation = Observation {
+fn offline_volume() -> stashfinder_core::assets::Observation {
+    use stashfinder_core::assets::*;
+    Observation {
         candidate_id: "synthetic-restart-fixture".into(),
         disk_number: None,
         model: None,
@@ -170,8 +163,192 @@ async fn rename_over_real_pipe_survives_process_termination_and_restart() {
                 value: "1".into(),
             }),
         },
+    }
+}
+
+#[tokio::test]
+async fn long_scan_paths_round_trip_through_search_directory_and_records() -> anyhow::Result<()> {
+    use stashfinder_core::{
+        Action, Response, browse::DirectoryRequest, file_operations::*, index::SearchRequest,
     };
-    let row = catalog.prepare(&observation, "Before").unwrap();
+    use stashfinder_service::scan::{Source, build};
+    use stashfinder_store::{catalog::Catalog, volume::Volume};
+    use stashfinder_windows::{
+        ipc::{request, snapshot},
+        scan::ScanEntry,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    struct Tree;
+    impl Source for Tree {
+        fn verify(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn changed(&mut self) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        fn enumerate(
+            &self,
+            relative: &[u16],
+            _: &AtomicBool,
+            consume: &mut dyn FnMut(&[ScanEntry]) -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            let entry = |name: &str, attributes| ScanEntry {
+                identity: None,
+                name: name.encode_utf16().collect(),
+                size: None,
+                created: None,
+                modified: None,
+                attributes,
+            };
+            if relative.is_empty() {
+                consume(&[entry("needle-a", 0), entry("needle-d", 0)])?;
+            }
+            if relative.len() < 10_000 {
+                consume(&[entry(&"测".repeat(100), 16)])
+            } else {
+                consume(&[entry("needle-b", 0), entry("needle-c", 0)])
+            }
+        }
+    }
+    let data = tempfile::tempdir()?;
+    let mut catalog = Catalog::open(data.path())?;
+    let mut device = offline_volume();
+    device.identity.filesystem = Some("exFAT".into());
+    let row = catalog.prepare(&device, "Archive")?;
+    catalog.finish(&row.partition_id)?;
+    let mut db = Volume::open(&catalog.volume_path(&row.filesystem_id)?)?;
+    build(&mut Tree, &mut db, &AtomicBool::new(false))?;
+    drop(db);
+    drop(catalog);
+    let name = format!(r"\\.\pipe\StashFinder.long-path-{}", std::process::id());
+    let _server = Server(
+        Command::new(env!("CARGO_BIN_EXE_stashfinder-service"))
+            .args(["--foreground", &name, "--data-dir"])
+            .arg(data.path())
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while snapshot(&name).await?.busy {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let call = |action| request(&name, action);
+    let Response::SearchStarted(id) = call(Action::SearchStart(SearchRequest {
+        text: "needle".into(),
+        names_only: true,
+        partitions: vec![],
+        filesystem_id: None,
+        replaces: None,
+        options: Default::default(),
+    }))
+    .await?
+    else {
+        panic!("missing search")
+    };
+    let prefix = format!("{}\\", "测".repeat(100)).repeat(100);
+    for (offset, expected) in [
+        "needle-a".into(),
+        format!("{prefix}needle-b"),
+        format!("{prefix}needle-c"),
+        "needle-d".into(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let Response::SearchPage(page) = call(Action::SearchBatch {
+            id,
+            offset,
+            limit: 100,
+            wait_ms: Some(1000),
+        })
+        .await?
+        else {
+            panic!("missing batch")
+        };
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.next, (offset < 3).then_some(offset + 1));
+        assert_eq!(&page.rows[0].file.path, expected);
+    }
+    let Response::SearchPage(page) = call(Action::SearchPage { id, offset: 1 }).await? else {
+        panic!("missing hit")
+    };
+    let hit = page.row.unwrap();
+    let directory = DirectoryRequest {
+        partition_id: row.partition_id.clone(),
+        filesystem_id: row.filesystem_id.clone(),
+        generation: Some(hit.generation.to_string()),
+        revision: Some(hit.revision.to_string()),
+        parent: Some(hit.file.parent.clone()),
+        offset: 0,
+        folders_only: false,
+        sort: Default::default(),
+        filter: None,
+    };
+    for offset in 0..2 {
+        let Response::Directory(page) = call(Action::Directory(DirectoryRequest {
+            offset,
+            ..directory.clone()
+        }))
+        .await?
+        else {
+            panic!("missing directory")
+        };
+        assert_eq!(page.ancestors.len(), 101);
+        assert_eq!(page.ancestors.last().unwrap().entry, hit.file.parent);
+        assert_eq!(
+            page.ancestors[12].entry,
+            hit.file.parent[..(12 * 101 - 1) * 2]
+        );
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.next, (offset == 0).then_some(1));
+        assert_eq!(
+            page.entries[0].path,
+            format!("{prefix}needle-{}", if offset == 0 { 'b' } else { 'c' })
+        );
+    }
+    let Response::SelectionStarted(id) =
+        call(Action::FileRecordsBegin(SelectionOrigin::Directory {
+            context: EntryRef {
+                partition_id: row.partition_id,
+                filesystem_id: row.filesystem_id,
+                generation: hit.generation.to_string(),
+                revision: hit.revision.to_string(),
+                entry: hit.file.parent,
+            },
+            all: false,
+            filter: None,
+        }))
+        .await?
+    else {
+        panic!("missing selection")
+    };
+    call(Action::FileSelectionAdd {
+        id,
+        chunk: SelectionChunk::Entries(vec![hit.file.entry]),
+    })
+    .await?;
+    call(Action::FileSelectionSeal { id }).await?;
+    let Response::SelectionPage(page) = call(Action::FileSelectionPage { id, offset: 0 }).await?
+    else {
+        panic!("missing records")
+    };
+    assert_eq!(
+        String::from_utf16(&record_text(&page.rows, false))?,
+        format!("Archive / {prefix}needle-b")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rename_over_real_pipe_survives_process_termination_and_restart() {
+    use stashfinder_core::{Action, SEARCH_SNAPSHOT_EXPIRED, file_operations::SelectionOrigin};
+    use stashfinder_store::catalog::Catalog;
+    use stashfinder_windows::ipc::{request, snapshot};
+    let data = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::open(data.path()).unwrap();
+    let row = catalog.prepare(&offline_volume(), "Before").unwrap();
     catalog.finish(&row.partition_id).unwrap();
     {
         use stashfinder_store::volume::*;

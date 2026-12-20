@@ -31,6 +31,7 @@ fn root_page(generation: &str) -> Box<DirectoryPage> {
         location: vec![1],
         ancestors: vec![Ancestor {
             entry: vec![1],
+            location_prefix: None,
             name: "\\".into(),
         }],
         entries: vec![],

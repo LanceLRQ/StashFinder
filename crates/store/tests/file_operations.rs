@@ -184,7 +184,7 @@ fn previous_schema_text_records_remain_readable_without_migrating_offline_data()
 }
 
 #[test]
-fn one_legitimate_deep_path_over_the_wire_budget_is_explicitly_rejected() {
+fn a_deep_ntfs_path_over_the_page_budget_preserves_every_component() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v.sqlite");
     let (mut volume, mut reference) = fixture(&path);
@@ -249,12 +249,16 @@ fn one_legitimate_deep_path_over_the_wire_budget_is_explicitly_rejected() {
     reference.revision = revision.to_string();
     reference.generation = generation.to_string();
     reference.entry = vec![120];
-    assert!(
-        file_operations::resolve(&path, &reference, false)
-            .unwrap_err()
-            .to_string()
-            .contains("单帧")
-    );
+    let file = file_operations::resolve(&path, &reference, false).unwrap();
+    let bytes = serde_json::to_vec(&file).unwrap();
+    assert!(bytes.len() > stashfinder_core::PAGE_BUDGET);
+    assert!(bytes.len() < stashfinder_core::MAX_FRAME);
+    let expected = format!("A{}", format!("\\{}", "测".repeat(220)).repeat(21));
+    assert_eq!(String::from_utf16(&file.relative).unwrap(), expected);
+    assert!(matches!(
+        file.identity,
+        Some(ExpectedIdentity::Ntfs { frn: 120 })
+    ));
 }
 #[test]
 fn resolves_raw_utf16_and_preserves_hard_link_paths() {

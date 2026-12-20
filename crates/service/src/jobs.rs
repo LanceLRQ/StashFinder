@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use stashfinder_core::{
-    MAX_FRAME, SEARCH_CATALOG_LOADING, SEARCH_SNAPSHOT_EXPIRED,
+    PAGE_BUDGET, SEARCH_CATALOG_LOADING, SEARCH_SNAPSHOT_EXPIRED,
     assets::{Asset, Snapshot},
     index::*,
     search::{Query, QueryOptions},
@@ -471,8 +471,7 @@ impl Indexes {
             let mut size = serde_json::to_vec(&page)?.len();
             for row in rows {
                 let bytes = serde_json::to_vec(&row)?.len();
-                if size + bytes + 1 > MAX_FRAME - 256 {
-                    ensure!(!page.rows.is_empty(), "搜索条目超过单帧上限");
+                if !page.rows.is_empty() && size + bytes + 1 > PAGE_BUDGET - 256 {
                     break;
                 }
                 size += bytes + 1;

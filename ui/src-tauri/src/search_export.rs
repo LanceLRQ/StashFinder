@@ -364,6 +364,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exports_a_long_path_between_short_pages_without_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("results.csv");
+        let long = format!(
+            "{}needle.mkv",
+            format!("{}\\", "测".repeat(100)).repeat(100)
+        );
+        let written = write_csv(
+            &path,
+            7,
+            3,
+            vec![[0, 3]],
+            &AtomicBool::new(false),
+            |action| {
+                let Response::SearchPage(mut page) = page(action, 3) else {
+                    unreachable!()
+                };
+                page.rows.truncate(1);
+                if page.rows[0].file.name == "row-0000001" {
+                    page.rows[0].file.path.clone_from(&long);
+                }
+                ready(Ok(Response::SearchPage(page)))
+            },
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(written, 3);
+        let csv = std::fs::read_to_string(path).unwrap();
+        assert!(csv.lines().nth(2).unwrap().contains(&long));
+        assert!(csv.lines().last().unwrap().contains("row-0000002"));
+    }
+
+    #[tokio::test]
     async fn streams_a_million_offline_rows_in_order_and_preserves_unknown_fields() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("results.csv");

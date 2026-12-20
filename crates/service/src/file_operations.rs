@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use stashfinder_core::{
-    MAX_FRAME,
+    PAGE_BUDGET,
     assets::{Asset, IdentityMatch, Snapshot},
     file_operations::*,
 };
@@ -358,8 +358,7 @@ impl Selection {
                 partition_name: asset.registration.name.clone(),
             };
             let size = serde_json::to_vec(&target)?.len() + 1;
-            if bytes + size > MAX_FRAME - 256 {
-                ensure!(!page.rows.is_empty(), "操作条目超过单帧传输上限");
+            if !page.rows.is_empty() && bytes + size > PAGE_BUDGET - 256 {
                 break;
             }
             bytes += size;

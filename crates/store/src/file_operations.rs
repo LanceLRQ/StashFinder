@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use stashfinder_core::{MAX_FRAME, file_operations::*, search::FileFilter};
+use stashfinder_core::{MAX_FRAME, PAGE_BUDGET, file_operations::*, search::FileFilter};
 use std::{collections::HashSet, path::Path};
 
 /// Resolve raw names in one local database snapshot, without touching the source volume.
@@ -314,17 +314,15 @@ impl ThumbnailPlan {
                 && &file.object == object
             {
                 let size = serde_json::to_vec(&file)?.len() + 1;
-                if size <= MAX_FRAME / 2 {
-                    if bytes + size > MAX_FRAME / 2 {
-                        break;
-                    }
-                    bytes += size;
-                    if *analyse {
-                        result.analyse_indices.push(result.files.len());
-                    }
-                    result.files.push(file);
-                    continue;
+                if !result.files.is_empty() && bytes + size > PAGE_BUDGET / 2 {
+                    break;
                 }
+                bytes += size;
+                if *analyse {
+                    result.analyse_indices.push(result.files.len());
+                }
+                result.files.push(file);
+                continue;
             }
             result.unavailable += 1;
         }

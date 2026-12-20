@@ -9,8 +9,11 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 17;
-pub const MAX_FRAME: usize = 16 * 1024;
+pub const PROTOCOL_VERSION: u32 = 18;
+pub const PAGE_BUDGET: usize = 16 * 1024;
+// One scan result can contain three UTF-16 path IDs encoded as JSON byte arrays.
+// Keep ordinary pages small, but allow a single long record and its directory context.
+pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const SNAPSHOT_EXPIRED: &str = "设备快照已更新，请刷新";
 pub const SEARCH_SNAPSHOT_EXPIRED: &str = "搜索结果已过期，请重新搜索";
 pub const SEARCH_CATALOG_LOADING: &str = "正在读取资产目录，请稍后搜索";

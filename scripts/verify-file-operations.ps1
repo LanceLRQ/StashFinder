@@ -19,7 +19,7 @@ function Request($Action) {
         $bytes=[Text.Encoding]::UTF8.GetBytes((@{version=$protocol;id=1;action=$Action}|ConvertTo-Json -Depth 10 -Compress))
         $writer=[IO.BinaryWriter]::new($pipe);$writer.Write([int]$bytes.Length);$writer.Write($bytes);$writer.Flush()
         $reader=[IO.BinaryReader]::new($pipe);$length=$reader.ReadInt32()
-        if($length -lt 1 -or $length -gt 16384){throw 'Invalid reply length'}
+        if($length -lt 1 -or $length -gt 2MB){throw 'Invalid reply length'}
         $body=$reader.ReadBytes($length);if($body.Length -ne $length){throw 'Truncated reply'}
         $reply=[Text.Encoding]::UTF8.GetString($body)|ConvertFrom-Json
         if($reply.body.kind -eq 'error'){throw $reply.body.data}

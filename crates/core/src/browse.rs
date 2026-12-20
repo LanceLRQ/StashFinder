@@ -42,6 +42,8 @@ pub struct DirectoryRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Ancestor {
     pub entry: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_prefix: Option<usize>,
     pub name: String,
 }
 

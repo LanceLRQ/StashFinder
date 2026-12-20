@@ -30,7 +30,7 @@ function Invoke-AssetAction($Action) {
         $writer.Flush()
         $reader = [IO.BinaryReader]::new($pipe)
         $length = $reader.ReadInt32()
-        if ($length -lt 1 -or $length -gt 16384) { throw 'Invalid reply size.' }
+        if ($length -lt 1 -or $length -gt 2MB) { throw 'Invalid reply size.' }
         $body = $reader.ReadBytes($length)
         if ($body.Length -ne $length) { throw 'Truncated reply.' }
         $reply = [Text.Encoding]::UTF8.GetString($body) | ConvertFrom-Json
