@@ -1710,8 +1710,8 @@ fn commit_settings_draft(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> bool {
     }
 
     if prefs_dirty {
-        match preferences::write(&dlg.app.config_path, &dlg.draft_prefs)
-            .and_then(|_| preferences::read(&dlg.app.config_path))
+        match preferences::write(&dlg.app.config_path.borrow(), &dlg.draft_prefs)
+            .and_then(|_| preferences::read(&dlg.app.config_path.borrow()))
         {
             Ok(saved) => {
                 *dlg.app.preferences.borrow_mut() = saved.clone();

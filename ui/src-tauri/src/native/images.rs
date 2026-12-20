@@ -201,6 +201,7 @@ impl Desktop {
     fn paths(&self) -> Paths {
         Paths::new(
             self.config_path
+                .borrow()
                 .parent()
                 .expect("configured preferences folder"),
             &self.local_path,

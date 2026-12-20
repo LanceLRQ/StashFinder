@@ -82,6 +82,7 @@ const LIBRARY_BACKUP: usize = 681;
 const LIBRARY_RESTORE: usize = 682;
 const LIBRARY_MIGRATE: usize = 683;
 const LIBRARY_ROLLBACK: usize = 684;
+const RETRY_PAGE: usize = 686;
 
 type Callback = Box<dyn FnOnce(&Desktop) + Send>;
 
@@ -105,6 +106,8 @@ struct Desktop {
     status_left: RefCell<String>,
     status_right: RefCell<String>,
     list: HWND,
+    empty_text: HWND,
+    retry_page: HWND,
     query: HWND,
     submit: HWND,
     scope: HWND,
@@ -140,7 +143,8 @@ struct Desktop {
     automatic: Cell<Option<bool>>,
     tasks_pending: Cell<bool>,
     preferences: RefCell<Preferences>,
-    config_path: PathBuf,
+    config_path: RefCell<PathBuf>,
+    session: RefCell<Option<runtime::Session>>,
     local_path: PathBuf,
     changing: Cell<bool>,
     composing: Cell<bool>,
@@ -181,7 +185,7 @@ pub(super) fn run() -> Result<()> {
     else {
         return Ok(());
     };
-    let _session = runtime::start(app.config_mut())?;
+    let session = runtime::start(app.config_mut())?;
     let overrides = app.config().app.app_directories_override.as_ref();
     let paths = match overrides {
         Some(tauri::utils::config::AppDirectoriesOverride::Directories(paths)) => Some(paths),
@@ -254,7 +258,7 @@ pub(super) fn run() -> Result<()> {
             Some(hinstance),
             None,
         )?;
-        let window = Rc::new(Desktop::new(hwnd, config, local, layout_prefs)?);
+        let window = Rc::new(Desktop::new(hwnd, config, local, layout_prefs, session)?);
         DESKTOP.set(Some(window.clone()));
         window.rebuild_tabs();
         window.present(true);
@@ -393,6 +397,7 @@ impl Desktop {
         config: PathBuf,
         local_path: PathBuf,
         layout_prefs: LayoutPrefs,
+        session: Option<runtime::Session>,
     ) -> Result<Self> {
         let config_path = runtime::preferences_path(&config)?;
         let prefs = preferences::read(&config_path);
@@ -514,6 +519,9 @@ impl Desktop {
                 ),
             ],
         )?;
+        use windows::Win32::System::SystemServices::{SS_CENTER, SS_NOPREFIX};
+        let empty_text = make(687, w!("STATIC"), "", SS_CENTER.0 | SS_NOPREFIX.0, false)?;
+        let retry_page = flat_button(RETRY_PAGE, "重试", ButtonKind::Primary, None)?;
         let list = make(
             230,
             WC_LISTVIEWW,
@@ -656,7 +664,10 @@ impl Desktop {
             automatic: Cell::new(None),
             tasks_pending: Cell::new(false),
             preferences: RefCell::new(preferences),
-            config_path,
+            empty_text,
+            retry_page,
+            config_path: RefCell::new(config_path),
+            session: RefCell::new(session),
             local_path,
             changing: Cell::new(false),
             composing: Cell::new(false),
@@ -764,6 +775,8 @@ impl Desktop {
         let px = |n: i32| n * dpi / 96;
         for hwnd in [
             self.list,
+            self.empty_text,
+            self.retry_page,
             self.tree,
             self.query,
             self.scope,
@@ -843,6 +856,19 @@ impl Desktop {
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
                 self.apply_theme();
                 return None;
+            }
+            WM_CTLCOLORSTATIC if HWND(l.0 as *mut _) == self.empty_text => {
+                let theme = self.theme.borrow();
+                if theme.appearance == Appearance::HighContrast {
+                    return None;
+                }
+                let dc = HDC(w.0 as *mut _);
+                // SAFETY: Windows supplies this DC for the static control's paint.
+                unsafe {
+                    SetTextColor(dc, theme.palette.text);
+                    SetBkColor(dc, theme.palette.content_bg);
+                }
+                return Some(theme.content_brush.0 as isize);
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 let target = HWND(l.0 as *mut _);
@@ -1122,7 +1148,13 @@ impl Desktop {
                 self.layout();
             }
             PIN => self.toggle_pin(),
+            REGISTER | RETRY_PAGE if runtime::deferred() => {
+                if let Err(error) = self.start_backend() {
+                    info(self.hwnd, "无法启动索引后台", &format!("{error:#}"));
+                }
+            }
             REGISTER => self.register_partition(),
+            RETRY_PAGE => self.manual_refresh(),
             GROUP_ASSETS => self.group_assets(),
             PARTITION_ACTIONS => self.context_menu(library::ASSET_MENU, None),
             TASK_ACTIONS => self.context_menu(library::TASK_MENU, None),
@@ -1362,7 +1394,11 @@ impl Desktop {
 
         let mut query_frame = RECT::default();
         if home {
-            let reg_w = px(106);
+            let reg_w = if runtime::deferred() {
+                px(144)
+            } else {
+                px(106)
+            };
             let act_w = px(72);
             let grp_w = px(96);
             let sub_w = px(68);
@@ -1566,6 +1602,22 @@ impl Desktop {
             (list_right - list_left).max(0),
             content_h,
         );
+        let center = (list_left + list_right) / 2;
+        let text_top = content_top + (content_h / 2 - px(64)).max(px(34));
+        place(
+            self.empty_text,
+            list_left + px(10),
+            text_top,
+            (list_right - list_left - px(20)).max(1),
+            px(68),
+        );
+        place(
+            self.retry_page,
+            center - px(73),
+            text_top + px(74),
+            px(146),
+            px(32),
+        );
         if prev_cmd_bottom != cmd_bottom
             || prev_query_frame != query_frame
             || prev_preview_area != next_preview_area
@@ -1598,9 +1650,84 @@ impl Desktop {
         send(self.status, SB_SETTEXTW, 1, label.as_ptr() as isize);
     }
 
+    fn show_empty_message(&self) {
+        let tabs = self.tabs.borrow();
+        let tab = tabs.active();
+        let message = tab.empty_message();
+        let deferred = runtime::deferred();
+        if let Some((text, _)) = &message {
+            set_text(
+                self.empty_text,
+                if deferred {
+                    "索引后台尚未启动"
+                } else {
+                    text
+                },
+            );
+            set_text(
+                self.retry_page,
+                if deferred {
+                    "启动索引后台"
+                } else {
+                    "重试"
+                },
+            );
+        }
+        show(self.list, message.is_none());
+        show(self.empty_text, message.is_some());
+        show(
+            self.retry_page,
+            message.is_some_and(|(_, retry)| retry || deferred),
+        );
+        set_text(
+            self.register,
+            if deferred {
+                "启动索引后台"
+            } else {
+                "登记分区"
+            },
+        );
+    }
+
+    fn start_backend(&self) -> Result<()> {
+        let Some(session) = self
+            .session
+            .borrow_mut()
+            .as_mut()
+            .map(runtime::Session::resume)
+        else {
+            return Ok(());
+        };
+        if !session? {
+            return Ok(());
+        }
+        let config = self.config_path.borrow().parent().unwrap().to_owned();
+        let path = runtime::preferences_path(&config)?;
+        let prefs = preferences::read(&path)?;
+        *self.config_path.borrow_mut() = path;
+        *self.preferences.borrow_mut() = prefs;
+        self.apply_theme();
+        self.show_empty_message();
+        self.layout();
+        self.refresh_assets(true);
+        let retry = matches!(
+            self.tabs.borrow().active().pane,
+            Page::Search(_) | Page::Browse(_)
+        );
+        if retry {
+            self.refresh_current();
+        }
+        Ok(())
+    }
+
     pub(super) fn refresh_status_right(&self) {
-        let count = self.snapshot.borrow().assets.len();
-        let summary = if count == 0 {
+        let snapshot = self.snapshot.borrow();
+        let count = snapshot.assets.len();
+        let summary = if runtime::deferred()
+            || count == 0 && (snapshot.error.is_some() || snapshot.busy || snapshot.version == 0)
+        {
+            "登记数量未知".into()
+        } else if count == 0 {
             "尚未登记分区".into()
         } else {
             format!("已登记 {count} 个分区")
@@ -1609,7 +1736,12 @@ impl Desktop {
     }
 
     fn status(&self, text: &str) {
-        self.tabs.borrow_mut().active_mut().status = text.into();
+        let mut tabs = self.tabs.borrow_mut();
+        let tab = tabs.active_mut();
+        if tab.empty_message().is_none() {
+            tab.status = text.into();
+        }
+        drop(tabs);
         self.set_status_left(text);
     }
 

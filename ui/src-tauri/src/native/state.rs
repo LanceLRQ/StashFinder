@@ -54,6 +54,7 @@ pub(super) struct Directory {
 
 #[derive(Default)]
 pub(super) struct Browse {
+    pub navigation: Option<(Location, Option<usize>)>,
     pub places: Vec<Location>,
     pub cursor: usize,
     pub sort: DirectorySort,
@@ -88,6 +89,21 @@ impl Browse {
             revision: d.revision.clone(),
             entry: d.location.clone(),
         })
+    }
+    pub fn begin_navigation(&mut self, location: Location, cursor: Option<usize>) {
+        self.navigation = Some((location, cursor));
+    }
+    pub fn finish_navigation(&mut self, success: bool) {
+        if let Some((place, cursor)) = self.navigation.take()
+            && success
+        {
+            if let Some(cursor) = cursor {
+                self.cursor = cursor;
+                self.directory = None;
+            } else {
+                self.visit(place);
+            }
+        }
     }
     pub fn visit(&mut self, location: Location) {
         self.places.truncate(self.cursor + 1);
@@ -195,6 +211,23 @@ pub(super) struct Tab {
     pub preview: bool,
 }
 impl Tab {
+    pub fn empty_message(&self) -> Option<(String, bool)> {
+        match &self.pane {
+            Page::Search(s) if s.total == 0 => {
+                if self.pending {
+                    Some(("正在搜索…".into(), false))
+                } else if s.id.is_none() || s.incomplete {
+                    Some((self.status.clone(), true))
+                } else {
+                    Some(("未找到匹配项".into(), false))
+                }
+            }
+            Page::Browse(b) if b.directory.is_none() && !self.pending => {
+                Some((self.status.clone(), b.location().is_some()))
+            }
+            _ => None,
+        }
+    }
     pub fn title(&self) -> String {
         match &self.pane {
             Page::Overview => "概览".into(),
@@ -283,6 +316,47 @@ impl Tabs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_history_navigation_keeps_the_current_folder_and_forward_history() {
+        let place = |n| Location {
+            volume: Volume {
+                id: "disk".into(),
+                filesystem: "fs".into(),
+                name: "Disk".into(),
+            },
+            parent: Some(vec![n]),
+        };
+        let mut browse = Browse::at(Some(place(1)), None);
+        browse.visit(place(2));
+        browse.visit(place(3));
+        browse.cursor = 1;
+        browse.begin_navigation(place(1), Some(0));
+        assert_eq!(browse.location().unwrap().parent, Some(vec![2]));
+        browse.finish_navigation(false);
+        assert_eq!((browse.cursor, browse.places.len()), (1, 3));
+        browse.begin_navigation(place(3), Some(2));
+        browse.finish_navigation(true);
+        assert_eq!((browse.cursor, browse.places.len()), (2, 3));
+    }
+
+    #[test]
+    fn empty_search_shows_failure_separately_from_zero_matches() {
+        let prefs = Preferences::default();
+        let mut tabs = Tabs::new(&prefs);
+        tabs.add(
+            Page::Search(Box::new(Search::new("missing".into(), &prefs))),
+            &prefs,
+        );
+        let tab = tabs.active_mut();
+        tab.status = "后台未连接".into();
+        assert_eq!(tab.empty_message().unwrap(), ("后台未连接".into(), true));
+        if let Page::Search(s) = &mut tab.pane {
+            s.id = Some(1);
+        }
+        tab.status = "0 个结果".into();
+        assert_eq!(tab.empty_message().unwrap(), ("未找到匹配项".into(), false));
+    }
 
     #[test]
     fn tabs_keep_independent_query_settings_and_reveal_the_search_origin_on_close() {

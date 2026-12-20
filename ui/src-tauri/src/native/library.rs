@@ -579,6 +579,40 @@ impl Desktop {
     pub(super) fn asset_inspector_model(&self) -> inspector::InspectorModel {
         let snapshot = self.snapshot.borrow();
         let Some(asset) = self.selected_asset() else {
+            if snapshot.assets.is_empty()
+                && (runtime::deferred()
+                    || snapshot.error.is_some()
+                    || snapshot.busy
+                    || snapshot.version == 0)
+            {
+                let deferred = runtime::deferred();
+                return inspector::InspectorModel {
+                    title: if deferred {
+                        "索引后台尚未启动"
+                    } else if snapshot.error.is_some() {
+                        "暂时无法读取登记"
+                    } else {
+                        "正在读取登记…"
+                    }
+                    .into(),
+                    subtitle: Some("登记数量未知".into()),
+                    warnings: if deferred {
+                        vec![]
+                    } else {
+                        snapshot.error.clone().into_iter().collect()
+                    },
+                    actions: vec![inspector::InspectorAction {
+                        command_id: if deferred { REGISTER } else { REFRESH_DEVICES },
+                        label: if deferred {
+                            "启动索引后台"
+                        } else {
+                            "刷新设备"
+                        },
+                        enabled: deferred || snapshot.error.is_some(),
+                    }],
+                    ..Default::default()
+                };
+            }
             let disks = snapshot
                 .assets
                 .iter()
@@ -814,6 +848,7 @@ impl Desktop {
                     let changed = app.snapshot.borrow().error.as_deref() != Some(error.as_str());
                     if changed {
                         app.snapshot.borrow_mut().error = Some(error.clone());
+                        app.refresh_status_right();
                         if home {
                             app.status(&error);
                             app.update_preview();
@@ -1491,6 +1526,16 @@ mod tests {
     }
 
     #[test]
+    fn disk_labels_distinguish_identical_models_and_keep_unknown_capacity_explicit() {
+        assert_ne!(
+            disk_label(Some("SSD"), Some(1024), "12345678-a"),
+            disk_label(Some("SSD"), Some(1024), "87654321-b")
+        );
+        assert!(disk_label(None, None, "disk").contains("容量未知"));
+        assert!(disk_label(Some("SSD"), Some(1024), "disk").contains("KiB"));
+    }
+
+    #[test]
     fn inspector_badges_distinguish_failed_waiting_and_successful_tasks() {
         for (state, label, tone) in [
             ("failed", "失败", inspector::BadgeTone::Danger),
@@ -1505,16 +1550,6 @@ mod tests {
             assert_eq!(badge.0, label);
             assert!(badge.1 == tone);
         }
-    }
-
-    #[test]
-    fn disk_labels_distinguish_identical_models_and_keep_unknown_capacity_explicit() {
-        assert_ne!(
-            disk_label(Some("SSD"), Some(1024), "12345678-a"),
-            disk_label(Some("SSD"), Some(1024), "87654321-b")
-        );
-        assert!(disk_label(None, None, "disk").contains("容量未知"));
-        assert!(disk_label(Some("SSD"), Some(1024), "disk").contains("KiB"));
     }
 
     #[test]

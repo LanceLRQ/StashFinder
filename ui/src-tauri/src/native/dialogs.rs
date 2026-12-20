@@ -242,8 +242,8 @@ impl Desktop {
         }
     }
     pub(super) fn save_preferences(&self, preferences: Preferences) -> bool {
-        match preferences::write(&self.config_path, &preferences)
-            .and_then(|_| preferences::read(&self.config_path))
+        match preferences::write(&self.config_path.borrow(), &preferences)
+            .and_then(|_| preferences::read(&self.config_path.borrow()))
         {
             Ok(saved) => {
                 *self.preferences.borrow_mut() = saved;

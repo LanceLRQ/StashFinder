@@ -482,6 +482,7 @@ impl Desktop {
             }
         }
         self.set_status_left(&status);
+        self.show_empty_message();
         self.changing.set(false);
         self.sync_sort_header();
         self.update_preview();
@@ -537,6 +538,7 @@ impl Desktop {
             }
         }
         self.set_status_left(&status);
+        self.show_empty_message();
         self.changing.set(false);
         self.update_preview();
         self.update_menu();
@@ -1453,14 +1455,22 @@ impl Desktop {
     }
 
     pub(super) fn visit(&self, place: Location) {
-        {
-            let mut tabs = self.tabs.borrow_mut();
-            if let Page::Browse(b) = &mut tabs.active_mut().pane {
-                b.visit(place);
-            }
-        }
-        self.rebuild_tabs();
-        self.start_directory();
+        self.navigate_to(place, None);
+    }
+    fn navigate_to(&self, place: Location, cursor: Option<usize>) {
+        let mut tabs = self.tabs.borrow_mut();
+        let tab = tabs.active_mut();
+        let Page::Browse(b) = &mut tab.pane else {
+            return;
+        };
+        b.begin_navigation(place, cursor);
+        let request = directory_request(b, false).expect("pending destination");
+        tab.epoch += 1;
+        tab.pending = true;
+        let (id, epoch) = (tab.id, tab.epoch);
+        drop(tabs);
+        self.set_status_left("正在读取目录…");
+        self.fetch_directory(id, epoch, request, 0..96);
     }
     pub(super) fn navigate(&self, command: usize) {
         if command == TAB_POPUP {
@@ -1496,9 +1506,11 @@ impl Desktop {
         let Page::Browse(b) = &mut tabs.active_mut().pane else {
             return;
         };
-        match command {
-            BACK if b.cursor > 0 => b.cursor -= 1,
-            FORWARD if b.cursor + 1 < b.places.len() => b.cursor += 1,
+        let (destination, cursor) = match command {
+            BACK if b.cursor > 0 => (b.places[b.cursor - 1].clone(), Some(b.cursor - 1)),
+            FORWARD if b.cursor + 1 < b.places.len() => {
+                (b.places[b.cursor + 1].clone(), Some(b.cursor + 1))
+            }
             UP => {
                 let Some(p) = b.location().cloned().filter(|p| p.parent.is_some()) else {
                     return;
@@ -1509,14 +1521,12 @@ impl Desktop {
                     .and_then(|d| d.ancestors.iter().rev().nth(1))
                     .filter(|a| !a.name.is_empty() && a.name != "\\")
                     .map(|a| a.entry.clone());
-                b.visit(Location { parent, ..p });
+                (Location { parent, ..p }, None)
             }
             _ => return,
-        }
-        b.directory = None;
+        };
         drop(tabs);
-        self.rebuild_tabs();
-        self.start_directory();
+        self.navigate_to(destination, cursor);
     }
     fn start_directory(&self) {
         let mut tabs = self.tabs.borrow_mut();
@@ -1524,6 +1534,7 @@ impl Desktop {
         let Page::Browse(b) = &mut tab.pane else {
             return;
         };
+        b.navigation = None;
         b.directory = None;
         b.stale = false;
         tab.index_dirty = false;
@@ -1609,6 +1620,26 @@ impl Desktop {
                     return;
                 };
                 tab.pending = false;
+                let navigating = b.navigation.is_some();
+                if navigating {
+                    b.finish_navigation(result.is_ok());
+                    if let Err(error) = &result {
+                        let message = format!("无法打开目标目录：{error:#}");
+                        if b.directory.is_none() {
+                            tab.status = message.clone();
+                        }
+                        drop(tabs);
+                        if active {
+                            app.sync_tree_location();
+                            app.set_status_left(&message);
+                            app.show_empty_message();
+                            info(app.hwnd, "原位置已保留", &message);
+                        }
+                        return;
+                    }
+                    tab.top = 0;
+                    tab.index_dirty = false;
+                }
                 let mut visual_changed = true;
                 match result {
                     Ok((meta, rows, revealed)) => {
@@ -1680,6 +1711,9 @@ impl Desktop {
                     }
                 }
                 drop(tabs);
+                if navigating {
+                    app.rebuild_tabs();
+                }
                 if active && visual_changed {
                     app.present_in_place(initial);
                     if initial {
@@ -2047,7 +2081,10 @@ pub(super) fn add_rows<T>(cache: &mut Rows<T>, offset: usize, rows: Vec<T>) {
 }
 
 pub(super) fn directory_request(browse: &Browse, stable: bool) -> Option<DirectoryRequest> {
-    let location = browse.location()?;
+    let location = match &browse.navigation {
+        Some((target, _)) if !stable => target,
+        _ => browse.location()?,
+    };
     let snapshot = browse.directory.as_ref().filter(|_| stable);
     Some(DirectoryRequest {
         partition_id: location.volume.id.clone(),

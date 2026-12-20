@@ -65,10 +65,14 @@ fn windows_service() -> bool {
     WINDOWS_SERVICE.get().copied().unwrap_or(false)
 }
 
+pub fn deferred() -> bool {
+    BACKEND_DEFERRED.load(Ordering::Relaxed)
+}
+
 fn ensure_backend_requested() -> Result<()> {
     ensure!(
         !BACKEND_DEFERRED.load(Ordering::Relaxed),
-        "本次未启动索引后台。退出并重新打开 StashFinder 后可选择启动。"
+        "本次未启动索引后台。可在概览中启动。"
     );
     Ok(())
 }
@@ -140,6 +144,24 @@ pub struct Session {
     _lock: Option<File>,
 }
 impl Session {
+    pub fn resume(&mut self) -> Result<bool> {
+        ensure!(deferred(), "索引后台已启动");
+        let Some(backend) = ManagedSession::start(
+            &std::env::current_exe()?,
+            PORTABLE.get().and_then(Option::as_ref),
+            || Ok(true),
+        )?
+        else {
+            return Ok(false);
+        };
+        BACKEND_DEFERRED.store(false, Ordering::Relaxed);
+        if let Err(error) = load_profile() {
+            BACKEND_DEFERRED.store(true, Ordering::Relaxed);
+            return Err(error);
+        }
+        self._backend = Some(backend);
+        Ok(true)
+    }
     fn defer(lock: Option<File>) -> Self {
         BACKEND_DEFERRED.store(true, Ordering::Relaxed);
         Self {
