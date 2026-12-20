@@ -13,7 +13,8 @@ pnpm install --frozen-lockfile
 pnpm package
 ```
 
-- The **portable ZIP** is in `.local/packages/`. Place `StashFinder.exe` in a writable folder and open it to register and manage partitions. Run `StashFinder.exe --quick-search` or double-click the included `QuickSearch.cmd` to search with the main window closed. Both entry points use the adjacent `data/` folder. [Using the portable build](docs/portable.en.md)
+- The **portable ZIP** is in `.local/packages/`. Place `StashFinder.exe` in a writable folder and open it to register and manage partitions. Run `StashFinder.exe --quick-search` or double-click the included `QuickSearch.cmd` to search with the main window closed. Both entry points share the active library, stored by default in the adjacent `data/` folder. [Using the portable build](docs/portable.en.md)
+- Use the **Library** menu to back up a live catalog, restore, migrate or roll back. Switching stops writes and preserves the old library. A backup includes indexes and settings, but excludes the original files on your disks. [Library guide](docs/development.en.md#library-backup-restore-and-migration)
 - The **Windows installer** is in `target/release/bundle/nsis/`. Run the installer. By default, the backend starts and stops with the app. Choose Windows service mode during installation to keep indexing after you close the window.
 
 When you first use the desktop-managed backend, choose to start it and approve the Windows administrator prompt. In the overview, open the partition registration dialog, select the partitions you want, and leave automatic initial indexing enabled. Once indexing finishes, double-click a partition to browse it, or enter a query in the overview and press Enter to search all registered partitions.

@@ -13,7 +13,8 @@ pnpm install --frozen-lockfile
 pnpm package
 ```
 
-- **便携版**在 `.local/packages/`。将 `StashFinder.exe` 放入可写目录，双击即可登记和管理分区。运行 `StashFinder.exe --quick-search` 或双击包内的 `QuickSearch.cmd` 可以独立搜索。两个入口共用程序旁 `data/` 中的索引。[便携版使用说明](docs/portable.md)
+- **便携版**在 `.local/packages/`。将 `StashFinder.exe` 放入可写目录，双击即可登记和管理分区。运行 `StashFinder.exe --quick-search` 或双击包内的 `QuickSearch.cmd` 可以独立搜索。两个入口共用当前目录库，默认保存在程序旁的 `data/` 中。[便携版使用说明](docs/portable.md)
+- **目录库**菜单可以在线备份、从备份恢复、迁移和回退。切换前停止后台写入，原库保留。备份包含索引和设置，不包含资料盘上的原文件。[目录库操作说明](docs/development.md#目录库备份恢复和迁移)
 - **安装版**在 `target/release/bundle/nsis/`。运行安装程序，后台默认随应用启动和退出。需要关闭窗口后继续更新索引时，可在安装时选择 Windows 服务模式。
 
 首次使用桌面管理的后台时，选择「启动索引后台」并确认 Windows 的管理员授权。进入「概览 → 登记分区…」，选中要管理的分区，保留「登记后自动建立索引」。建库完成后，可以双击分区打开目录，也可以在概览输入关键词，按 Enter 搜索所有已登记分区。
