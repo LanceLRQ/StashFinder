@@ -346,6 +346,15 @@ impl Runner {
                             "分区已移除登记"
                         };
                         tasks.set_state(&task.id, "superseded", Some(reason))?;
+                    } else if matches!(task.state.as_str(), "queued" | "waiting")
+                        && asset
+                            .is_some_and(|a| !a.registration.observation.identity.can_identify())
+                    {
+                        tasks.set_state(
+                            &task.id,
+                            "failed",
+                            Some(crate::assets::LIMITED_REGISTRATION),
+                        )?;
                     }
                 }
                 for id in tasks.paused_partitions()? {
@@ -564,6 +573,11 @@ impl Runner {
             .iter()
             .find(|a| a.registration.partition_id == partition)
             .context("分区未登记")?;
+        ensure!(
+            asset.registration.observation.identity.can_identify(),
+            "{}",
+            crate::assets::LIMITED_REGISTRATION
+        );
         ensure!(eligible(asset), "分区未就绪、离线或身份无法确认");
         ensure!(
             matches!(mode, IndexMode::ScanOnly)

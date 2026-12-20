@@ -10,6 +10,9 @@ use std::{
     thread,
 };
 
+pub(crate) const LIMITED_REGISTRATION: &str =
+    "登记时身份信息不足，无法建立索引。请检查硬盘连接并刷新设备，身份可识别后可另行登记。";
+
 pub struct Assets {
     state: Arc<Mutex<State>>,
     sender: SyncSender<Work>,
@@ -90,6 +93,10 @@ impl Assets {
                                 !selected.weak || *allow_weak,
                                 "身份信息不足，需要单独确认按新分区登记"
                             );
+                            ensure!(
+                                !selected.weak || *auto_index == Some(false),
+                                "身份信息不足，无法建立索引。请检查硬盘连接并刷新设备，或选择仅登记。"
+                            );
                             let fresh = probe()?;
                             let current = fresh
                                 .iter()
@@ -103,10 +110,7 @@ impl Assets {
                             ensure!(!duplicate(current, &fresh), "设备身份冲突");
                             let existing = db.list()?;
                             ensure!(
-                                !existing
-                                    .iter()
-                                    .any(|r| r.state != "historical"
-                                        && related(&r.observation, current)),
+                                !existing.iter().any(|r| blocks_registration(r, current)),
                                 "分区已登记或需要确认归属，请刷新"
                             );
                             let row = db.prepare(current, name)?;
@@ -303,6 +307,14 @@ fn related(a: &Observation, b: &Observation) -> bool {
             && a.identity.compare(&b.identity) != IdentityMatch::Different)
 }
 
+fn blocks_registration(row: &Registration, current: &Observation) -> bool {
+    // A registration without stable evidence can never claim a newly identifiable
+    // volume. Let the user explicitly create a separate library without rebinding it.
+    row.state != "historical"
+        && related(&row.observation, current)
+        && (row.observation.identity.can_identify() || !current.identity.can_identify())
+}
+
 fn build_snapshot(
     db: &mut Catalog,
     observations: &[Observation],
@@ -366,6 +378,10 @@ fn build_snapshot(
                             asset.error = Some("文件系统已变化，旧索引保留".into());
                         }
                     }
+                    _ if !row.observation.identity.can_identify() => {
+                        asset.connection = "uncertain".into();
+                        asset.error = Some(LIMITED_REGISTRATION.into());
+                    }
                     _ => {
                         asset.connection = "uncertain".into();
                         asset.error = Some("身份信息不足，需要确认归属".into());
@@ -384,9 +400,9 @@ fn build_snapshot(
             .iter()
             .filter(|o| o.identity.layout != Layout::UnsupportedPartition)
             .map(|o| {
-                let registered = assets.iter().any(|a| {
-                    a.registration.state != "historical" && related(&a.registration.observation, o)
-                });
+                let registered = assets
+                    .iter()
+                    .any(|a| blocks_registration(&a.registration, o));
                 let confirmed = registered
                     && o.eligible()
                     && assets.iter().any(|a| {
@@ -406,7 +422,7 @@ fn build_snapshot(
                 };
                 Candidate {
                     observation: o.clone(),
-                    weak: o.identity.compare(&o.identity) != IdentityMatch::Same,
+                    weak: !o.identity.can_identify(),
                     blocked,
                     registered: confirmed && !conflict,
                 }

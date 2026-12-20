@@ -1091,7 +1091,7 @@ impl Desktop {
                         app.hwnd,
                         "确认登记分区",
                         &format!(
-                            "分区「{name}」身份信息不足，无法可靠匹配已有记录。仍按新分区登记？"
+                            "分区「{name}」身份信息不足，无法建立索引。请检查硬盘连接并刷新设备。仍要仅登记此分区吗？"
                         ),
                     )
                 {
@@ -1432,7 +1432,7 @@ fn candidate_label(candidate: &Candidate) -> String {
         o.identity.filesystem.as_deref().unwrap_or("未知"),
         o.model.as_deref().unwrap_or("型号未知"),
         if candidate.weak {
-            " · 身份待确认"
+            " · 仅可登记，无法建索引"
         } else {
             ""
         }

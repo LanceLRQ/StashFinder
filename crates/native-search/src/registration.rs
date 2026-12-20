@@ -101,7 +101,7 @@ pub async fn register_named(
                 candidate_id: volume.candidate_id.clone(),
                 name: name.clone(),
                 allow_weak: chosen.weak && allow_weak,
-                auto_index: Some(auto_index),
+                auto_index: Some(auto_index && !chosen.weak),
             },
         )
         .await

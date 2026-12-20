@@ -280,7 +280,7 @@ impl Browser {
                             if !o.eligible() {
                                 "不支持的文件系统"
                             } else if c.weak {
-                                "身份信息不足，需确认"
+                                "身份信息不足，仅可登记"
                             } else {
                                 "可登记"
                             },

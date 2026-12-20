@@ -77,7 +77,7 @@ impl Window {
                 MessageBoxW(
                     Some(self.hwnd),
                     &HSTRING::from(format!(
-                        "分区「{}」身份信息不足，无法可靠匹配已有记录。仍按新分区登记？",
+                        "分区「{}」身份信息不足，无法建立索引。请检查硬盘连接并按 F5 刷新。仍要仅登记此分区吗？",
                         volume_name(&candidate.observation)
                     )),
                     w!("确认登记分区"),

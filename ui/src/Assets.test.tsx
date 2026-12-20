@@ -575,6 +575,7 @@ test("weak identity requires explicit confirmation and cancel sends nothing", as
   fireEvent.click((await screen.findAllByRole("checkbox"))[0]);
   fireEvent.click(screen.getByRole("button", { name: "登记所选分区" }));
   const confirmation = screen.getByRole("dialog", { name: "身份信息不足" });
+  expect(confirmation.textContent).toContain("无法建立索引");
   expect(screen.queryByRole("dialog", { name: "选择分区登记" })).toBeNull();
   fireEvent.click(within(confirmation).getByRole("button", { name: "关闭" }));
   expect(screen.getByRole("dialog", { name: "选择分区登记" })).toBeTruthy();
@@ -583,6 +584,29 @@ test("weak identity requires explicit confirmation and cancel sends nothing", as
       .mocked(invoke)
       .mock.calls.some(([command]) => command === "asset_command"),
   ).toBe(false);
+});
+
+test("weak identity confirmation saves only the registration even with automatic indexing checked", async () => {
+  const data = snapshot();
+  data.candidates[0].weak = true;
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === "asset_snapshot" ? data : undefined,
+  );
+  render(<Assets />);
+  await openRegistration();
+  fireEvent.click((await screen.findAllByRole("checkbox"))[0]);
+  fireEvent.click(screen.getByRole("button", { name: "登记所选分区" }));
+  fireEvent.click(screen.getByRole("button", { name: "仅登记，不建索引" }));
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith("asset_command", {
+      action: {
+        register: expect.objectContaining({
+          allow_weak: true,
+          auto_index: false,
+        }),
+      },
+    }),
+  );
 });
 
 test("escape dismisses the rename dialog without saving", async () => {

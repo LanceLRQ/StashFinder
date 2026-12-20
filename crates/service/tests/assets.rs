@@ -75,6 +75,118 @@ fn registration_lists_unmounted_data_and_probe_errors_but_skips_unsupported_part
 }
 
 #[test]
+fn weak_registration_requires_records_only_and_stronger_evidence_gets_a_new_library() {
+    use stashfinder_store::tasks::Tasks;
+    let root = tempfile::tempdir().unwrap();
+    let mut device = observation();
+    device.identity.layout = Layout::Mbr {
+        signature: 12,
+        offset: 1048576,
+        length: 104857600,
+        device: None,
+    };
+    let found = Arc::new(Mutex::new(device));
+    let source = found.clone();
+    let assets = Assets::start(root.path().into(), move || {
+        Ok(vec![source.lock().unwrap().clone()])
+    });
+    let tasks = Tasks::open(root.path()).unwrap();
+    let register = |state: &Snapshot, auto_index| {
+        assets
+            .submit(Action::Register {
+                version: state.version,
+                candidate_id: "volume-a".into(),
+                name: "A".into(),
+                allow_weak: true,
+                auto_index: Some(auto_index),
+            })
+            .unwrap();
+        settled(&assets)
+    };
+    let initial = settled(&assets);
+    assert!(initial.candidates[0].weak);
+    let rejected = register(&initial, true);
+    assert!(rejected.assets.is_empty());
+    assert!(rejected.error.as_deref().unwrap().contains("仅登记"));
+    assert!(tasks.list().unwrap().is_empty());
+
+    let saved = register(&rejected, false);
+    let original = &saved.assets[0];
+    assert_eq!(original.connection, "uncertain");
+    assert!(original.error.as_deref().unwrap().contains("刷新"));
+    assert!(tasks.paused(&original.registration.partition_id).unwrap());
+    assert!(tasks.list().unwrap().is_empty());
+    assert!(saved.candidates[0].blocked.is_some());
+
+    if let Layout::Mbr { device, .. } = &mut found.lock().unwrap().identity.layout {
+        *device = Some("stable-id".into());
+    }
+    assets.submit(Action::Refresh).unwrap();
+    let refreshed = settled(&assets);
+    assert!(!refreshed.candidates[0].weak);
+    assert!(refreshed.candidates[0].blocked.is_none());
+    let registered = register(&refreshed, true);
+    assert_eq!(registered.assets.len(), 2);
+    let old = registered
+        .assets
+        .iter()
+        .find(|a| a.registration.partition_id == original.registration.partition_id)
+        .unwrap();
+    assert_eq!(old.connection, "uncertain");
+    assert!(old.mounts.is_empty());
+    let new = registered
+        .assets
+        .iter()
+        .find(|a| a.connection == "online")
+        .unwrap();
+    assert_ne!(
+        new.registration.filesystem_id,
+        old.registration.filesystem_id
+    );
+    assert_eq!(
+        tasks.list().unwrap()[0].partition_id,
+        new.registration.partition_id
+    );
+    assert!(registered.candidates[0].registered);
+}
+
+#[test]
+fn a_legacy_weak_build_stops_waiting_without_claiming_the_disk() {
+    use stashfinder_core::index::IndexMode;
+    use stashfinder_service::supervisor::Runner;
+    use stashfinder_store::{catalog::Catalog, tasks::Tasks};
+    let root = tempfile::tempdir().unwrap();
+    let mut found = observation();
+    found.identity.serial = None;
+    let mut catalog = Catalog::open(root.path()).unwrap();
+    let row = catalog.prepare(&found, "Legacy").unwrap();
+    catalog.finish(&row.partition_id).unwrap();
+    let mut tasks = Tasks::open(root.path()).unwrap();
+    let id = tasks
+        .enqueue(&row.partition_id, "build", IndexMode::Journal, false)
+        .unwrap()
+        .id;
+    tasks.set_state(&id, "waiting", None).unwrap();
+    let assets = Assets::start(root.path().into(), move || Ok(vec![found.clone()]));
+    let runner = Runner::start(root.path().into());
+    let snapshot = settled(&assets);
+    let start = Instant::now();
+    while !runner.ready() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    runner.observe(snapshot.clone());
+    let task = tasks.get(&id).unwrap();
+    assert_eq!(task.state, "failed");
+    assert!(task.error.unwrap().contains("身份"));
+    assert!(runner.retry(&id, &snapshot).is_err());
+    assert_eq!(
+        catalog.get(&row.partition_id).unwrap().filesystem_id,
+        row.filesystem_id
+    );
+}
+
+#[test]
 fn registration_can_queue_the_first_index_or_leave_it_for_manual_start() {
     for (auto_index, filesystem) in [(true, "NTFS"), (true, "exFAT"), (false, "NTFS")] {
         let root = tempfile::tempdir().unwrap();

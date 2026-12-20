@@ -40,6 +40,10 @@ pub enum IdentityMatch {
 }
 
 impl Identity {
+    pub fn can_identify(&self) -> bool {
+        self.compare(self) == IdentityMatch::Same
+    }
+
     pub fn compare(&self, other: &Self) -> IdentityMatch {
         use IdentityMatch::*;
         let partition = match (&self.layout, &other.layout) {

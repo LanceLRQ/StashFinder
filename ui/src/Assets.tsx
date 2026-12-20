@@ -235,7 +235,7 @@ export default function Assets({
               candidate_id,
               name,
               allow_weak: candidate.weak && allowWeak,
-              auto_index: autoIndex,
+              auto_index: autoIndex && !candidate.weak,
             },
           },
         });
@@ -758,6 +758,11 @@ export default function Assets({
                           {candidate.blocked}
                         </small>
                       )}
+                      {candidate.weak && !candidate.blocked && (
+                        <small className="candidate-blocked">
+                          仅可登记，无法建索引
+                        </small>
+                      )}
                     </span>
                     {candidate.registered && (
                       <span
@@ -900,12 +905,12 @@ export default function Assets({
           }}
           actions={
             <button disabled={disabled} onClick={() => void register(true)}>
-              按新分区登记
+              仅登记，不建索引
             </button>
           }
         >
           <p>
-            这些分区可以按新分区登记，但再次接入时可能无法自动识别。不会自动关联已有记录。
+            身份信息不足的分区无法建立索引，也不会关联已有记录。请检查硬盘连接并刷新设备，或仅保存登记。其他分区仍按原设置处理。
           </p>
         </Modal>
       )}

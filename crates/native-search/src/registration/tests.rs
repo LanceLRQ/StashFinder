@@ -222,7 +222,7 @@ async fn expired_weak_confirmation_requires_reselection_and_is_never_replayed() 
             action,
             Action::Register {
                 allow_weak: true,
-                auto_index: Some(true),
+                auto_index: Some(false),
                 ..
             }
         ));
