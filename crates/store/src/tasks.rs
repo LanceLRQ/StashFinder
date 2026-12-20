@@ -40,7 +40,27 @@ impl Tasks {
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 3,
             "任务库版本不支持"
         );
+        // Keep the two successful completion times even when routine history is pruned.
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS index_activity(
+            partition_id TEXT PRIMARY KEY, full_at INTEGER, incremental_at INTEGER)",
+        )?;
         Ok(Self { db })
+    }
+    pub fn index_times(&self, partition: &str) -> Result<(Option<u64>, Option<u64>)> {
+        let (full, sync): (Option<i64>, Option<i64>) = self
+            .db
+            .query_row(
+                "SELECT full_at,incremental_at FROM index_activity WHERE partition_id=?1",
+                [partition],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        Ok((
+            full.map(u64::try_from).transpose()?,
+            sync.map(u64::try_from).transpose()?,
+        ))
     }
     pub fn scan_mode(&self, partition: &str) -> Result<bool> {
         Ok(self.db.query_row(
@@ -192,6 +212,13 @@ impl Tasks {
             "任务不存在"
         );
         if state == "completed" {
+            tx.execute(
+                "INSERT INTO index_activity(partition_id, full_at, incremental_at)
+                 SELECT partition_id, CASE WHEN kind!='sync' THEN updated END, CASE WHEN kind='sync' THEN updated END
+                 FROM tasks WHERE id=?1 AND kind IN ('build','rebuild','scan','sync')
+                 ON CONFLICT(partition_id) DO UPDATE SET
+                 full_at=COALESCE(excluded.full_at,full_at),
+                 incremental_at=COALESCE(excluded.incremental_at,incremental_at)",[id])?;
             tx.execute(
                 "UPDATE tasks SET state='superseded',updated=?2
                  WHERE partition_id=(SELECT partition_id FROM tasks WHERE id=?1)

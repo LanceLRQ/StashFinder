@@ -48,6 +48,8 @@ pub(super) struct Directory {
     pub records: Rows<SearchRow>,
     pub total: usize,
     pub partial: bool,
+    pub indexed_at: Option<u64>,
+    pub needs_validation: bool,
 }
 
 #[derive(Default)]

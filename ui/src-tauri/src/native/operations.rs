@@ -14,6 +14,8 @@ pub(super) struct FileRecord {
     pub reference: EntryRef,
     pub online: bool,
     pub partial: bool,
+    pub indexed_at: Option<u64>,
+    pub needs_validation: bool,
     pub connection: String,
 }
 impl FileRecord {
@@ -34,6 +36,8 @@ impl FileRecord {
             row: result.file.clone(),
             online: result.connection == "online",
             partial: result.partial,
+            indexed_at: result.indexed_at,
+            needs_validation: result.needs_validation,
             connection: result.connection.clone(),
         }
     }
@@ -127,6 +131,8 @@ impl Desktop {
                     row,
                     online: connection == "online",
                     partial: directory.partial,
+                    indexed_at: directory.indexed_at,
+                    needs_validation: directory.needs_validation,
                     connection: connection.into(),
                 })
             }

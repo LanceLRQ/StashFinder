@@ -92,6 +92,12 @@ pub(super) fn bytes(count: u64) -> String {
     }
     format!("{count} B")
 }
+pub(super) fn disk_label(model: Option<&str>, size: Option<u64>, id: &str) -> String {
+    let model = model.filter(|s| !s.trim().is_empty()).unwrap_or("型号未知");
+    let capacity = size.map_or_else(|| "容量未知".into(), bytes);
+    let short = id.chars().take(8).collect::<String>();
+    format!("{model} · {capacity} · {short}")
+}
 pub(super) fn scope_label(asset: &Asset) -> String {
     let registration = &asset.registration;
     let name = &registration.name;
@@ -336,8 +342,12 @@ impl Desktop {
         let rows = self.asset_rows.borrow();
         let asset = match rows.get(row) {
             Some(AssetRow::Disk(index)) if col == 0 => {
-                let disk = &data.assets[*index].registration.observation;
-                return format!("硬盘 · {}", disk.model.as_deref().unwrap_or("型号未知"));
+                let r = &data.assets[*index].registration;
+                return disk_label(
+                    r.observation.model.as_deref(),
+                    r.observation.disk_bytes,
+                    &r.disk_id,
+                );
             }
             Some(AssetRow::Partition(index)) => &data.assets[*index],
             _ => return String::new(),
@@ -346,10 +356,10 @@ impl Desktop {
         let o = &r.observation;
         match col {
             0 => r.name.clone(),
-            1 => o.model.clone().unwrap_or_else(|| "硬盘型号未知".into()),
+            1 => disk_label(o.model.as_deref(), o.disk_bytes, &r.disk_id),
             2 => {
-                if asset.mounts.is_empty() {
-                    o.mounts.join("、")
+                if asset.mounts.is_empty() && !o.mounts.is_empty() {
+                    format!("上次 {}", o.mounts.join("、"))
                 } else {
                     asset.mounts.join("、")
                 }
@@ -655,8 +665,9 @@ impl Desktop {
                 ratio: (used as f64 / c.total as f64).clamp(0.0, 1.0) as f32,
                 primary: format!("已用 {} / 共 {}", bytes(used), bytes(c.total)),
                 detail: format!(
-                    "剩余 {} · 采样于 {}",
+                    "剩余 {}（{:.1}%）· 采样于 {}",
                     bytes(c.free),
+                    c.free as f64 / c.total as f64 * 100.0,
                     date(Some(c.sampled_at))
                 ),
             }
@@ -670,14 +681,19 @@ impl Desktop {
                     .unwrap_or_else(|| "未知".into()),
             ),
             (
-                "挂载点".into(),
+                if asset.mounts.is_empty() && !mounts.is_empty() {
+                    "上次挂载"
+                } else {
+                    "挂载点"
+                }
+                .into(),
                 if mounts.is_empty() {
                     "未挂载".into()
                 } else {
                     mounts
                 },
             ),
-            ("上次接入".into(), date(r.last_seen)),
+            ("上次在线".into(), date(r.last_seen)),
         ];
         if let Some(index) = self
             .task_indexes
@@ -690,6 +706,8 @@ impl Desktop {
                 idx_text.push_str("（自动更新已暂停）");
             }
             fields.push(("最近索引".into(), idx_text));
+            fields.push(("最近增量".into(), date(index.incremental_at)));
+            fields.push(("完整扫描".into(), date(index.full_at)));
         }
         fields.push(("分区 ID".into(), r.partition_id.clone()));
         fields.push(("文件系统 ID".into(), r.filesystem_id.clone()));
@@ -701,7 +719,7 @@ impl Desktop {
         let can_index = eligible(&asset) && snapshot.error.is_none();
         inspector::InspectorModel {
             title: r.name.clone(),
-            subtitle: Some(o.model.clone().unwrap_or_else(|| "物理硬盘型号未知".into())),
+            subtitle: Some(disk_label(o.model.as_deref(), o.disk_bytes, &r.disk_id)),
             badge: Some((connection(&asset).into(), badge_tone)),
             capacity,
             thumbnail_caption: None,
@@ -1487,6 +1505,16 @@ mod tests {
             assert_eq!(badge.0, label);
             assert!(badge.1 == tone);
         }
+    }
+
+    #[test]
+    fn disk_labels_distinguish_identical_models_and_keep_unknown_capacity_explicit() {
+        assert_ne!(
+            disk_label(Some("SSD"), Some(1024), "12345678-a"),
+            disk_label(Some("SSD"), Some(1024), "87654321-b")
+        );
+        assert!(disk_label(None, None, "disk").contains("容量未知"));
+        assert!(disk_label(Some("SSD"), Some(1024), "disk").contains("KiB"));
     }
 
     #[test]

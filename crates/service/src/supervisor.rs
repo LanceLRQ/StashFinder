@@ -461,6 +461,8 @@ impl Runner {
                         paused: false,
                         index_version: Some(format!("{}:{}", index.generation, index.revision)),
                         indexed_at: index.indexed_at,
+                        full_at: None,
+                        incremental_at: None,
                     },
                 );
             }
@@ -472,8 +474,13 @@ impl Runner {
                         paused: false,
                         index_version: None,
                         indexed_at: None,
+                        full_at: None,
+                        incremental_at: None,
                     })
                     .paused = true;
+            }
+            for (id, partition) in &mut partitions {
+                (partition.full_at, partition.incremental_at) = tasks.index_times(id)?;
             }
             let mut hash = DefaultHasher::new();
             partitions.hash(&mut hash);

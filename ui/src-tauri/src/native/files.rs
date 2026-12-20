@@ -87,7 +87,7 @@ pub(super) const FILE_MENU: &[(usize, &str)] = &[
 const FILE_COLUMNS: &[(SortField, &str, i32)] = &[
     (SortField::Name, "名称", 222),
     (SortField::Path, "所在目录 / 路径", 244),
-    (SortField::Partition, "分区", 122),
+    (SortField::Partition, "分区 / 索引状态", 210),
     (SortField::Size, "大小", 106),
     (SortField::Type, "类型", 86),
     (SortField::Modified, "修改时间", 153),
@@ -1372,6 +1372,9 @@ impl Desktop {
                                         && old.file.size == row.file.size
                                         && old.file.modified == row.file.modified
                                         && old.connection == row.connection
+                                        && old.partial == row.partial
+                                        && old.needs_validation == row.needs_validation
+                                        && old.indexed_at == row.indexed_at
                                         && old.duplicate_group == row.duplicate_group
                                 })
                             });
@@ -1637,6 +1640,8 @@ impl Desktop {
                         if same_directory {
                             if let Some(d) = b.directory.as_mut() {
                                 d.revision = meta.revision;
+                                d.indexed_at = meta.indexed_at;
+                                d.needs_validation = meta.needs_validation;
                                 add_rows(&mut d.records, range.start, rows);
                             }
                             visual_changed = false;
@@ -1653,6 +1658,8 @@ impl Desktop {
                                 records: Rows::new(),
                                 total: meta.total,
                                 partial: meta.partial,
+                                indexed_at: meta.indexed_at,
+                                needs_validation: meta.needs_validation,
                             });
                             add_rows(&mut d.records, range.start, rows);
                             if let Some((index, row)) = revealed {
@@ -2210,7 +2217,16 @@ fn cell(
         }
         Some(1) => row.path.clone(),
         Some(2) => search.map_or(String::new(), |s| {
-            format!("{} · {}", s.partition_name, choice_label(&s.connection))
+            let mut label = format!("{} · {}", s.partition_name, choice_label(&s.connection));
+            if s.partial {
+                label.push_str(" · 部分索引");
+            }
+            if s.needs_validation {
+                label.push_str(" · 待校验");
+            } else if s.connection != "online" {
+                label.push_str(" · 上次快照");
+            }
+            label
         }),
         Some(3) if row.kind == "folder" => "—".into(),
         Some(3) => format_file_size(row.size.as_deref()),

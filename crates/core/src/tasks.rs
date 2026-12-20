@@ -32,6 +32,8 @@ pub struct PartitionIndex {
     pub paused: bool,
     pub index_version: Option<String>,
     pub indexed_at: Option<u64>,
+    pub full_at: Option<u64>,
+    pub incremental_at: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

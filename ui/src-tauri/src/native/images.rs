@@ -24,6 +24,8 @@ type PreviewIdentity = (
     Option<String>,
     String,
     bool,
+    Option<u64>,
+    bool,
 );
 
 #[derive(Default)]
@@ -490,6 +492,8 @@ impl Desktop {
                 r.row.modified.clone(),
                 r.connection.clone(),
                 r.partial,
+                r.indexed_at,
+                r.needs_validation,
             )
         });
         if key.is_some()
@@ -544,6 +548,26 @@ impl Desktop {
         if record.partial {
             warnings.push("此目录仅有部分索引，可能缺少未扫描的子项。".into());
         }
+        if record.needs_validation {
+            warnings.push("索引待校验，结果可能与磁盘现状不同。".into());
+        }
+        let disk = self
+            .snapshot
+            .borrow()
+            .assets
+            .iter()
+            .map(|a| &a.registration)
+            .find(|r| {
+                r.partition_id == record.source.id && r.filesystem_id == record.source.filesystem
+            })
+            .map(|r| {
+                library::disk_label(
+                    r.observation.model.as_deref(),
+                    r.observation.disk_bytes,
+                    &r.disk_id,
+                )
+            })
+            .unwrap_or_else(|| "未确认".into());
         let mut actions = vec![];
         if record.online {
             actions.push(inspector::InspectorAction {
@@ -590,6 +614,16 @@ impl Desktop {
             capacity: None,
             thumbnail_caption: (!is_folder).then(|| "正在读取缩略图…".into()),
             fields: vec![
+                ("物理硬盘".into(), disk),
+                (
+                    if record.online {
+                        "索引时间"
+                    } else {
+                        "上次快照"
+                    }
+                    .into(),
+                    library::date(record.indexed_at),
+                ),
                 ("完整路径".into(), record.row.path.clone()),
                 (
                     "修改时间".into(),

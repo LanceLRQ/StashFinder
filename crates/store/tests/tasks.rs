@@ -2,6 +2,28 @@ use stashfinder_core::index::IndexMode;
 use stashfinder_store::tasks::Tasks;
 
 #[test]
+fn completed_index_times_survive_pruning_and_ignore_failed_updates() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut tasks = Tasks::open(root.path())?;
+    assert_eq!(tasks.index_times("a")?, (None, None));
+    for (kind, state) in [("scan", "completed"), ("sync", "failed")] {
+        let task = tasks.enqueue("a", kind, IndexMode::ScanOnly, true)?;
+        tasks.set_state(&task.id, state, None)?;
+    }
+    let (full, incremental) = tasks.index_times("a")?;
+    assert!(full.is_some() && incremental.is_none());
+    let task = tasks.enqueue("a", "sync", IndexMode::Journal, true)?;
+    tasks.set_state(&task.id, "completed", None)?;
+    drop(tasks);
+    let tasks = Tasks::open(root.path())?;
+    let (saved, sync) = tasks.index_times("a")?;
+    assert_eq!(saved, full);
+    assert!(sync.is_some());
+    assert_eq!(tasks.index_times("b")?, (None, None));
+    Ok(())
+}
+
+#[test]
 fn queued_tasks_and_policy_survive_restart_and_cancellation_targets_one_id() {
     let dir = tempfile::tempdir().unwrap();
     let mut tasks = Tasks::open(dir.path()).unwrap();
