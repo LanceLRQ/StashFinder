@@ -109,6 +109,10 @@ pub fn validate_service_root(root: &Path) -> Result<()> {
         "服务数据目录必须直接位于 ProgramData 下"
     );
     ensure!(root.is_dir(), "服务数据目录必须预先创建");
+    validate_private_tree(root)
+}
+
+pub fn validate_private_tree(root: &Path) -> Result<()> {
     let mut pending = vec![root.to_path_buf()];
     while let Some(path) = pending.pop() {
         let metadata = std::fs::symlink_metadata(&path)?;
@@ -192,6 +196,37 @@ pub fn validate_service_root(root: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub fn create_private_directory(path: &Path) -> Result<()> {
+    use windows::Win32::{
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::CreateDirectoryW,
+    };
+    // SAFETY: The descriptor remains allocated until CreateDirectoryW copies it.
+    unsafe {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            windows::core::w!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: false.into(),
+        };
+        let result = CreateDirectoryW(&HSTRING::from(path.as_os_str()), Some(&attributes));
+        LocalFree(Some(HLOCAL(descriptor.0)));
+        result?;
+    }
+    validate_private_tree(path)
 }
 
 /// Resolve the registered desktop user's runtime directories, including a service running as SYSTEM.

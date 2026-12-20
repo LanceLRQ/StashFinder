@@ -2,6 +2,7 @@ pub mod assets;
 mod file_operations;
 pub mod index;
 pub mod jobs;
+pub mod library;
 pub mod runtime;
 pub mod scan;
 pub mod supervisor;
@@ -163,6 +164,16 @@ pub async fn serve_runtime(
                     bail!("资产服务未配置")
                 };
                 match request.action {
+                    Action::LibraryInfo => {
+                        let root = indexes.context("索引服务未配置")?.runner.root();
+                        let preferences = library::profile_id(root)
+                            .map(|_| std::fs::read_to_string(root.join("preferences.json")))
+                            .transpose()?;
+                        Ok(Response::LibraryInfo {
+                            path: root.to_path_buf(),
+                            preferences,
+                        })
+                    }
                     Action::Page { version, offset } => {
                         Ok(Response::Page(Box::new(assets.page(version, offset)?)))
                     }

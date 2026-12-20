@@ -167,6 +167,57 @@ fn offline_volume() -> stashfinder_core::assets::Observation {
 }
 
 #[tokio::test]
+async fn restarted_backend_reads_the_migrated_catalog_instead_of_the_anchor() -> anyhow::Result<()>
+{
+    use stashfinder_service::library::{self, Change};
+    use stashfinder_store::{catalog::Catalog, tasks::Tasks};
+    use stashfinder_windows::ipc::snapshot;
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().join("base");
+    let mut original = Catalog::open(&base)?;
+    Tasks::open(&base)?.set_enabled(false)?;
+    let row = original.prepare(&offline_volume(), "原库")?;
+    original.finish(&row.partition_id)?;
+    let selected = library::switch(
+        &base,
+        Change::Migrate {
+            parent: dir.path(),
+            preferences: br#"{"version":1}"#,
+        },
+        false,
+    )?;
+    Catalog::open(&selected)?.rename(&row.partition_id, "迁移后")?;
+    let name = format!(r"\\.\pipe\StashFinder.migration-{}", std::process::id());
+    let _server = Server(
+        Command::new(env!("CARGO_BIN_EXE_stashfinder-service"))
+            .args(["--foreground", &name, "--data-dir"])
+            .arg(&base)
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let data = snapshot(&name).await?;
+        if !data.busy {
+            assert_eq!(data.assets[0].registration.name, "迁移后");
+            assert!(data.assets[0].mounts.is_empty());
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(original.get(&row.partition_id)?.name, "原库");
+    let stashfinder_core::Response::LibraryInfo { path, preferences } =
+        stashfinder_windows::ipc::request(&name, stashfinder_core::Action::LibraryInfo).await?
+    else {
+        panic!("missing library information")
+    };
+    assert_eq!(path, selected);
+    assert_eq!(preferences.as_deref(), Some(r#"{"version":1}"#));
+    Ok(())
+}
+
+#[tokio::test]
 async fn long_scan_paths_round_trip_through_search_directory_and_records() -> anyhow::Result<()> {
     use stashfinder_core::{
         Action, Response, browse::DirectoryRequest, file_operations::*, index::SearchRequest,

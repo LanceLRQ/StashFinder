@@ -9,7 +9,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 pub const PAGE_BUDGET: usize = 16 * 1024;
 // One scan result can contain three UTF-16 path IDs encoded as JSON byte arrays.
 // Keep ordinary pages small, but allow a single long record and its directory context.
@@ -30,6 +30,7 @@ pub struct Request {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Status,
+    LibraryInfo,
     Page {
         version: Option<u64>,
         offset: usize,
@@ -147,6 +148,10 @@ pub struct Reply {
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum Response {
     Status(Status),
+    LibraryInfo {
+        path: std::path::PathBuf,
+        preferences: Option<String>,
+    },
     Page(Box<Page>),
     Accepted,
     Index(index::IndexStatus),

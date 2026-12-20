@@ -92,6 +92,7 @@ pub fn run(args: &[String]) -> Result<()> {
             }
             std::fs::create_dir_all(&root)?;
             let _lock = storage::lock_backend(&root)?;
+            let root = crate::library::resolve(&root, false)?;
             let name = args
                 .get(1)
                 .filter(|s| !s.starts_with("--"))
@@ -205,6 +206,7 @@ fn run_session(
     let mut shutdown_gate = None;
     std::fs::create_dir_all(&root)?;
     let _lock = storage::lock_backend(&root)?;
+    let root = crate::library::resolve(&root, mode == "desktop_session")?;
     tokio::runtime::Runtime::new()?.block_on(async {
         // Own the endpoint before starting any writer for this portable directory.
         let pipe = create_pipe(endpoint, owner, true)?;
@@ -292,6 +294,7 @@ fn run_service() -> Result<()> {
         storage::validate_service_root(&root)?;
         enable_backup_read()?;
         let _lock = storage::lock_backend(&root)?;
+        let root = crate::library::resolve(&root, true)?;
         tokio::runtime::Runtime::new()?.block_on(async {
             let pipe = create_pipe(endpoint, &sid, true)?;
             stashfinder_store::catalog::Catalog::open(&root)?;

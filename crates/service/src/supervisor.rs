@@ -99,10 +99,19 @@ fn runtime_directories(root: &std::path::Path) -> Result<Vec<PathBuf>> {
     if let Some(layout) =
         stashfinder_windows::portable::Layout::discover(&std::env::current_exe()?)?
     {
-        if std::fs::canonicalize(&layout.index)? == std::fs::canonicalize(root)? {
-            paths = vec![layout.root.join("data")];
+        let data = layout.root.join("data");
+        if std::fs::canonicalize(root)?.starts_with(&data) {
+            paths = vec![data];
+        } else {
+            paths.push(data);
         }
     } else {
+        if crate::library::profile_id(root).is_some() {
+            let anchor = stashfinder_windows::storage::program_data()?.join("StashFinder");
+            if anchor.is_dir() {
+                paths.push(anchor);
+            }
+        }
         let owner_file = root.join("owner.sid");
         let owner = if owner_file.try_exists()? {
             std::fs::read_to_string(owner_file)?
@@ -117,6 +126,10 @@ fn runtime_directories(root: &std::path::Path) -> Result<Vec<PathBuf>> {
 }
 
 impl Runner {
+    pub(crate) fn root(&self) -> &std::path::Path {
+        &self.shared.root
+    }
+
     pub fn start(root: PathBuf) -> Self {
         let excluded = runtime_directories(&root);
         let scan_excluded = excluded

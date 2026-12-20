@@ -18,6 +18,32 @@ pub fn available_disk_space(path: &std::path::Path) -> Result<u64> {
     Ok(free)
 }
 
+pub fn require_fixed_storage(path: &std::path::Path) -> Result<()> {
+    const DRIVE_FIXED: u32 = 3;
+    let mut root = vec![0u16; 32768];
+    let mut guid = [0u16; 64];
+    // SAFETY: Both output buffers are owned here and the mount point is null-terminated.
+    unsafe {
+        GetVolumePathNameW(&HSTRING::from(path.as_os_str()), &mut root)?;
+        let mount = windows::core::PCWSTR(root.as_ptr());
+        ensure!(
+            GetDriveTypeW(mount) == DRIVE_FIXED,
+            "请选择本地固定磁盘上的目录"
+        );
+        GetVolumeNameForVolumeMountPointW(mount, &mut guid)?;
+    }
+    let name =
+        String::from_utf16(&guid[..guid.iter().position(|v| *v == 0).context("卷标识无效")?])?;
+    let device = Device::open(name.trim_end_matches('\\'), 0)?;
+    let descriptor = device.query(IOCTL_STORAGE_QUERY_PROPERTY, Some(&[0u8; 12]))?;
+    let bus = read_field::<u32>(&descriptor, offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType))?;
+    ensure!(
+        descriptor[offset_of!(STORAGE_DEVICE_DESCRIPTOR, RemovableMedia)] == 0
+            && bus != BusTypeUsb.0 as u32,
+        "移动或 USB 磁盘可保存备份，不能作为活动目录库位置"
+    );
+    Ok(())
+}
 pub trait Scalar: Sized {
     fn decode(bytes: &[u8]) -> Result<Self>;
     fn width() -> usize;

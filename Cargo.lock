@@ -3078,12 +3078,14 @@ dependencies = [
  "anyhow",
  "futures-util",
  "rusqlite",
+ "serde",
  "serde_json",
  "stashfinder-core",
  "stashfinder-store",
  "stashfinder-windows",
  "tempfile",
  "tokio",
+ "uuid",
  "windows-service",
 ]
 

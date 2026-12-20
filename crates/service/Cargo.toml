@@ -13,6 +13,8 @@ tokio.workspace = true
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 anyhow.workspace = true
 serde_json.workspace = true
+serde.workspace = true
+uuid = { version = "=1.29.0", features = ["v4"] }
 tempfile.workspace = true
 
 [dev-dependencies]
