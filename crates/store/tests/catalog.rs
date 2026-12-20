@@ -2,6 +2,145 @@ use stashfinder_core::assets::*;
 use stashfinder_store::catalog::Catalog;
 
 #[test]
+fn backup_includes_wal_history_settings_and_only_committed_changes() -> anyhow::Result<()> {
+    use stashfinder_core::{index::IndexMode, search::Query};
+    use stashfinder_store::{
+        backup,
+        search::SearchIndex,
+        tasks::Tasks,
+        volume::{Entry, Object},
+    };
+    use std::sync::atomic::AtomicBool;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("original");
+    let package = tmp.path().join("备份");
+    let dest = tmp.path().join("restored");
+    let mut catalog = Catalog::open(&root)?;
+    let mut tasks = Tasks::open(&root)?;
+    let old = catalog.prepare(&observed("old"), "历史盘")?;
+    catalog.finish(&old.partition_id)?;
+    catalog.archive(&old.partition_id)?;
+    let row = catalog.prepare(&observed("live"), "盘")?;
+    catalog.finish(&row.partition_id)?;
+    catalog.rename(&row.partition_id, "资料盘")?;
+    tasks.set_enabled(false)?;
+    tasks.set_paused(&row.partition_id, true)?;
+    tasks.set_scan_mode(&row.partition_id, true)?;
+    let queued = tasks.enqueue(&row.partition_id, "build", IndexMode::CreateJournal, false)?;
+    let mut volume = catalog.open_volume(&catalog.get(&row.partition_id)?)?;
+    let g = volume.begin_generation()?;
+    let objects = [1u8, 2].map(|id| Object {
+        id: vec![id],
+        kind: if id == 1 { "folder" } else { "file" }.into(),
+        source: "path".into(),
+        identity: None,
+        size: None,
+        created: None,
+        modified: None,
+        attributes: 0,
+    });
+    let entries = [1u8, 2].map(|id| Entry {
+        id: vec![id],
+        object: vec![id],
+        parent: (id == 2).then_some(vec![1]),
+        name: if id == 1 {
+            vec![92]
+        } else {
+            "needle.mkv".encode_utf16().collect()
+        },
+    });
+    volume.write_batch(g, &objects, &entries, &[], None)?;
+    volume.complete(g)?;
+    volume.publish_snapshot(g)?;
+    let writer = rusqlite::Connection::open(catalog.volume_path(&row.filesystem_id)?)?;
+    writer.execute_batch(
+        "PRAGMA wal_autocheckpoint=0; UPDATE capacity_snapshot SET free=125;
+        BEGIN IMMEDIATE; UPDATE capacity_snapshot SET free=1;",
+    )?;
+    let prefs = br#"{"version":1,"categories":["video"],"search_bookmarks":["saved"],"filter_presets":["film"]}"#;
+    backup::create(&root, &package, prefs)?;
+    writer.execute_batch("ROLLBACK")?;
+    catalog.rename(&row.partition_id, "改名后")?;
+    backup::restore(&package, &dest, |_| Ok(()))?;
+    let restored = Catalog::read(&dest)?;
+    assert_eq!(restored.get(&old.partition_id)?.state, "historical");
+    restored.health(&old.filesystem_id)?;
+    let current = restored.get(&row.partition_id)?;
+    assert_eq!(current.name, "资料盘");
+    let volume = restored.open_volume(&current)?;
+    assert_eq!(volume.capacity()?.unwrap().free, 125);
+    let index = SearchIndex::load(&volume)?.unwrap();
+    let results = index.search(
+        &Query::parse("needle", true)?,
+        &[],
+        10,
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!(results.rows[0].path, "needle.mkv");
+    let saved = Tasks::open(&dest)?;
+    assert!(!saved.enabled()?);
+    assert!(saved.paused(&row.partition_id)? && saved.scan_mode(&row.partition_id)?);
+    assert_eq!(saved.get(&queued.id)?.state, "interrupted");
+    assert_eq!(tasks.get(&queued.id)?.state, "queued");
+    assert_eq!(std::fs::read(dest.join("preferences.json"))?, prefs);
+    assert_eq!(catalog.get(&row.partition_id)?.name, "改名后");
+    Ok(())
+}
+
+#[test]
+fn backup_is_never_published_incomplete_and_restore_never_overwrites() -> anyhow::Result<()> {
+    use stashfinder_store::{backup, tasks::Tasks};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("source");
+    let package = temp.path().join("backup");
+    let dest = temp.path().join("new");
+    let mut catalog = Catalog::open(&root)?;
+    Tasks::open(&root)?;
+    let row = catalog.prepare(&observed("disk"), "保留")?;
+    let prefs = br#"{"version":1}"#;
+    assert!(backup::create(&root, &package, prefs).is_err());
+    assert!(!package.exists());
+    catalog.finish(&row.partition_id)?;
+    let other = catalog.prepare(&observed("other"), "其他分区")?;
+    catalog.finish(&other.partition_id)?;
+    backup::create(&root, &package, prefs)?;
+    assert!(backup::create(&root, &package, prefs).is_err());
+    assert!(backup::restore(&package, &root, |_| Ok(())).is_err());
+    let manifest = package.join("manifest.json");
+    let original = std::fs::read(&manifest)?;
+    let mut future: serde_json::Value = serde_json::from_slice(&original)?;
+    future["format"] = 999.into();
+    std::fs::write(&manifest, serde_json::to_vec(&future)?)?;
+    assert!(backup::restore(&package, &dest, |_| Ok(())).is_err());
+    std::fs::remove_file(&manifest)?;
+    assert!(backup::restore(&package, &dest, |_| Ok(())).is_err());
+    std::fs::write(&manifest, &original)?;
+    std::fs::write(package.join("preferences.json"), br#"{"version":2}"#)?;
+    assert!(backup::restore(&package, &dest, |_| Ok(())).is_err());
+    std::fs::write(package.join("preferences.json"), prefs)?;
+    let child = package
+        .join("volumes")
+        .join(format!("{}.sqlite", row.filesystem_id));
+    let other_name = format!("volumes/{}.sqlite", other.filesystem_id);
+    let mut swapped: serde_json::Value = serde_json::from_slice(&original)?;
+    swapped["files"][format!("volumes/{}.sqlite", row.filesystem_id)] =
+        swapped["files"][&other_name].clone();
+    std::fs::write(&manifest, serde_json::to_vec(&swapped)?)?;
+    std::fs::copy(package.join(&other_name), &child)?;
+    assert!(
+        backup::restore(&package, &dest, |_| Ok(()))
+            .unwrap_err()
+            .to_string()
+            .contains("归属")
+    );
+    std::fs::write(child, b"broken")?;
+    assert!(backup::restore(&package, &dest, |_| Ok(())).is_err());
+    assert!(!dest.exists());
+    catalog.health(&row.filesystem_id)?;
+    Ok(())
+}
+
+#[test]
 fn removing_a_partition_removes_only_its_catalog_and_index_and_allows_registration_again() {
     let root = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::open(root.path()).unwrap();
