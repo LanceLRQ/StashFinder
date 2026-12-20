@@ -66,6 +66,65 @@ fn names(db: &Volume) -> Vec<String> {
         .collect()
 }
 #[test]
+fn scan_reclaims_obsolete_rows_atomically_and_keeps_open_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v.sqlite");
+    let mut db = Volume::create(&path, "{}").unwrap();
+    let mut source = Fixture {
+        changes: VecDeque::new(),
+        broken: false,
+        name: "first.txt".into(),
+    };
+    let cancel = AtomicBool::new(false);
+    build(&mut source, &mut db, &cancel).unwrap();
+    let original = SearchIndex::load(&db).unwrap().unwrap();
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let count = |table: &str| {
+        sql.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    sql.execute_batch(
+        "CREATE TRIGGER interrupt BEFORE DELETE ON objects WHEN OLD.generation=1
+        BEGIN SELECT RAISE(ABORT, 'cleanup interrupted'); END;",
+    )
+    .unwrap();
+    source.name = "second.txt".into();
+    let err = build(&mut source, &mut db, &cancel).unwrap_err();
+    assert!(err.to_string().contains("cleanup interrupted"));
+    drop(db);
+    let mut db = Volume::open(&path).unwrap();
+    assert_eq!(db.active_generation().unwrap(), Some(original.generation));
+    assert!(names(&db).contains(&"first.txt".into()));
+    sql.execute_batch("DROP TRIGGER interrupt").unwrap();
+    source.broken = true;
+    for _ in 0..4 {
+        assert!(build(&mut source, &mut db, &cancel).is_err());
+        assert_eq!(count("generations"), 2);
+        assert_eq!(count("paths"), 4);
+    }
+    source.broken = false;
+    let mut last = db.index_status().unwrap().generation.unwrap();
+    for _ in 0..10 {
+        build(&mut source, &mut db, &cancel).unwrap();
+        let current = db.active_generation().unwrap().unwrap();
+        assert!(current > last);
+        last = current;
+        assert_eq!(count("generations"), 1);
+        assert_eq!(count("paths"), 3);
+        assert_eq!(count("objects"), 3);
+        assert_eq!(count("native_identity"), 1);
+    }
+    assert_eq!(count("pragma_foreign_key_check"), 0);
+    assert!(names(&db).contains(&"second.txt".into()));
+    let first = original
+        .search(&Query::parse("first", true).unwrap(), &[], 1, &cancel)
+        .unwrap();
+    assert_eq!(first.rows[0].path, "first.txt");
+}
+
+#[test]
 fn scan_replaces_only_after_stable_complete_enumeration_and_preserves_on_error() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = Volume::create(&dir.path().join("v.sqlite"), "{}").unwrap();

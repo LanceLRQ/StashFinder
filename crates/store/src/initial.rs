@@ -202,6 +202,7 @@ impl Volume {
         )?;
         tx.execute("DELETE FROM objects WHERE generation=?1", [generation])?;
         tx.execute_batch("DROP TABLE IF EXISTS temp.initial_paths;")?;
+        Self::reclaim_older(&tx, generation)?;
         tx.commit()?;
         Ok(())
     }

@@ -589,7 +589,32 @@ impl Volume {
             )
             .optional()?
             .context("搜索索引构建后分区代次已变化")?;
+        if !incremental {
+            Self::reclaim_older(tx, generation)?;
+        }
         Ok((revision, completed))
+    }
+
+    pub(crate) fn reclaim_older(tx: &rusqlite::Transaction<'_>, generation: i64) -> Result<()> {
+        // A failed attempt supersedes only earlier failures. Publication also retires
+        // interrupted builds. Keep the latest ID so SQLite cannot reuse stale references.
+        let obsolete = tx
+            .prepare(
+                "SELECT g.id FROM generations g CROSS JOIN index_state s
+             WHERE s.id=1 AND g.id < ?1 AND g.id IS NOT s.active_generation
+               AND (g.phase='failed' OR s.active_generation=?1)",
+            )?
+            .query_map([generation], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in obsolete {
+            tx.execute("DELETE FROM paths WHERE generation=?1", [id])?;
+            tx.execute("DELETE FROM pending_metadata WHERE generation=?1", [id])?;
+            tx.execute("DELETE FROM video_analysis WHERE generation=?1", [id])?;
+            // Native identities cascade from objects. Manual analysis history is independent.
+            tx.execute("DELETE FROM objects WHERE generation=?1", [id])?;
+            tx.execute("DELETE FROM generations WHERE id=?1", [id])?;
+        }
+        Ok(())
     }
 
     pub fn has_pending_metadata(&self, generation: i64) -> Result<bool> {
@@ -670,7 +695,10 @@ impl Volume {
     }
 
     pub fn fail_generation(&self, generation: i64, message: &str) -> Result<()> {
-        ensure!(self.db.execute("UPDATE generations SET phase='failed',complete=0,error=?2 WHERE id=?1 AND id NOT IN (SELECT active_generation FROM index_state WHERE active_generation IS NOT NULL)",params![generation,message])? == 1,"构建代次不存在或已经发布");
+        let tx = self.db.unchecked_transaction()?;
+        ensure!(tx.execute("UPDATE generations SET phase='failed',complete=0,error=?2 WHERE id=?1 AND id NOT IN (SELECT active_generation FROM index_state WHERE active_generation IS NOT NULL)",params![generation,message])? == 1,"构建代次不存在或已经发布");
+        Self::reclaim_older(&tx, generation)?;
+        tx.commit()?;
         Ok(())
     }
 
