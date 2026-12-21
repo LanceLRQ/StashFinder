@@ -127,6 +127,72 @@ async fn connects_to_real_process_rejects_bad_request_and_reconnects() {
 }
 
 #[tokio::test]
+async fn exited_search_client_releases_capacity_without_closing_live_tabs() -> anyhow::Result<()> {
+    use stashfinder_core::{Action, Response, index::SearchRequest};
+    use stashfinder_windows::ipc::request;
+    async fn search(name: &str) -> anyhow::Result<u64> {
+        let action = Action::SearchStart(SearchRequest {
+            text: "file".into(),
+            names_only: false,
+            partitions: vec![],
+            filesystem_id: None,
+            replaces: None,
+            options: Default::default(),
+        });
+        let Response::SearchStarted(id) = request(name, action).await? else {
+            anyhow::bail!("unexpected response")
+        };
+        Ok(id)
+    }
+    const CLIENT: &str = "STASHFINDER_TEST_EXITING_SEARCH_CLIENT";
+    if let Ok(name) = std::env::var(CLIENT) {
+        for _ in 0..63 {
+            search(&name).await?;
+        }
+        assert!(
+            search(&name)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("快照过多")
+        );
+        return Ok(());
+    }
+    let name = format!(r"\\.\pipe\StashFinder.snapshots-{}", std::process::id());
+    let data = tempfile::tempdir()?;
+    let server = Server(
+        Command::new(env!("CARGO_BIN_EXE_stashfinder-service"))
+            .args(["--foreground", &name, "--data-dir"])
+            .arg(data.path())
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    assert_eq!(status(&name).await?.process_id, server.0.id());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while stashfinder_windows::ipc::snapshot(&name).await?.busy {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let live = search(&name).await?;
+    let child = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "exited_search_client_releases_capacity_without_closing_live_tabs",
+        ])
+        .env(CLIENT, &name)
+        .output()?;
+    assert!(child.status.success(), "{child:?}");
+    let new = search(&name).await?;
+    for id in [live, new] {
+        assert!(matches!(
+            request(&name, Action::SearchPage { id, offset: 0 }).await?,
+            Response::SearchPage(_)
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn unavailable_service_has_a_bounded_wait() {
     let start = std::time::Instant::now();
     assert!(

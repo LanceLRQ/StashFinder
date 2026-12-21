@@ -28,6 +28,15 @@ use windows::{
 pub const DEFAULT_PIPE: &str = r"\\.\pipe\StashFinder.M0";
 pub const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
+pub fn client_process(pipe: &NamedPipeServer) -> Result<crate::portable::Process> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    let mut pid = 0;
+    // SAFETY: The connected server and writable PID remain valid during the call.
+    unsafe { GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut pid)? };
+    crate::portable::Process::open(pid)
+}
+
 /// A search or file-selection ID must outlive service restarts while a desktop window is open.
 pub fn allocate_operation_id() -> Result<u64> {
     let mut luid = LUID::default();

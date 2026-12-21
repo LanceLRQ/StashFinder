@@ -82,6 +82,7 @@ pub async fn serve_runtime(
                 continue;
             },
             _ = heartbeat.tick() => {
+                if let Some(indexes) = indexes { indexes.reap_exited_clients(); }
                 if let Some(assets) = assets {
                     if let Some(indexes) = indexes { indexes.observe(assets.snapshot()); }
                     if refreshed.elapsed() >= std::time::Duration::from_secs(5) {
@@ -242,9 +243,11 @@ pub async fn serve_runtime(
                         ))
                     }
                     Action::SearchStart(request) => Ok(Response::SearchStarted(
-                        indexes
-                            .context("索引服务未配置")?
-                            .search(request, &assets.snapshot())?,
+                        indexes.context("索引服务未配置")?.search_for_client(
+                            request,
+                            &assets.snapshot(),
+                            stashfinder_windows::ipc::client_process(&client).ok(),
+                        )?,
                     )),
                     Action::Directory(request) => Ok(Response::Directory(Box::new(
                         indexes

@@ -12,7 +12,7 @@ use stashfinder_store::{
         query::{ResultSet, Source},
     },
 };
-use stashfinder_windows::ipc::allocate_operation_id;
+use stashfinder_windows::{ipc::allocate_operation_id, portable::Process};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
@@ -36,6 +36,7 @@ struct SearchJob {
 }
 #[derive(Default)]
 struct SearchState {
+    owner: Option<Process>,
     cancel: Arc<AtomicBool>,
     finished: Arc<Notify>,
     partitions: Vec<String>,
@@ -321,6 +322,14 @@ impl Indexes {
         self.runner.observe(snapshot);
     }
     pub fn search(&self, request: SearchRequest, snapshot: &Snapshot) -> Result<u64> {
+        self.search_for_client(request, snapshot, None)
+    }
+    pub(crate) fn search_for_client(
+        &self,
+        request: SearchRequest,
+        snapshot: &Snapshot,
+        owner: Option<Process>,
+    ) -> Result<u64> {
         ensure!(
             snapshot.error.is_none() || snapshot.discovery_failed,
             "资产目录不可用：{}",
@@ -399,6 +408,9 @@ impl Indexes {
         if let Some(previous) = request.replaces {
             mailbox.cancel(previous);
         }
+        if mailbox.searches.len() >= MAX_SEARCH_SNAPSHOTS {
+            mailbox.reap_exited_clients();
+        }
         ensure!(
             mailbox.searches.len() < MAX_SEARCH_SNAPSHOTS,
             "搜索快照过多，请关闭不需要的搜索标签页"
@@ -406,6 +418,7 @@ impl Indexes {
         mailbox.searches.insert(
             id,
             SearchState {
+                owner,
                 cancel: cancel.clone(),
                 partitions: assets
                     .iter()
@@ -424,6 +437,13 @@ impl Indexes {
         });
         self.mailbox.1.notify_all();
         Ok(id)
+    }
+    pub(crate) fn reap_exited_clients(&self) {
+        self.mailbox
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reap_exited_clients();
     }
     pub fn cancel_search(&self, id: u64) {
         let mut mailbox = self.mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -524,6 +544,17 @@ impl Indexes {
     }
 }
 impl Mailbox {
+    fn reap_exited_clients(&mut self) {
+        // Only a signalled process handle proves exit. A closed request pipe does not.
+        let exited = self
+            .searches
+            .iter()
+            .filter_map(|(&id, state)| state.owner.as_ref()?.wait(0).ok()?.then_some(id))
+            .collect::<Vec<_>>();
+        for id in exited {
+            self.cancel(id);
+        }
+    }
     fn cancel(&mut self, id: u64) {
         if let Some(state) = self.searches.remove(&id) {
             state.cancel.store(true, Ordering::Release);
