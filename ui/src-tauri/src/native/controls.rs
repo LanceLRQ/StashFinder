@@ -224,6 +224,7 @@ pub(super) fn popup(owner: HWND, groups: &[(&str, &[(usize, &str)])]) -> Result<
 #[derive(Clone)]
 pub(super) enum Field {
     Edit(&'static str, String),
+    ReadOnly(&'static str, String),
     Rename(&'static str, String, bool),
     Check(&'static str, bool),
     Choice(&'static str, Vec<String>, usize),
@@ -444,7 +445,9 @@ unsafe extern "system" fn form_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                         .iter()
                         .zip(&form.children)
                         .map(|(field, &h)| match field {
-                            Field::Edit(..) | Field::Rename(..) => Value::Text(text(h)),
+                            Field::Edit(..) | Field::ReadOnly(..) | Field::Rename(..) => {
+                                Value::Text(text(h))
+                            }
                             Field::Check(..) => Value::Check(checked(h)),
                             Field::Choice(..) => {
                                 Value::Choice(send(h, CB_GETCURSEL, 0, 0).max(0) as usize)
@@ -530,14 +533,23 @@ fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
     for (i, field) in form.fields.iter().enumerate() {
         let id = 10 + i;
         let (label, control, height, full) = match field {
-            Field::Edit(label, value) | Field::Rename(label, value, _) => (
+            Field::Edit(label, value)
+            | Field::ReadOnly(label, value)
+            | Field::Rename(label, value, _) => (
                 *label,
                 child(
                     hwnd,
                     id,
                     w!("EDIT"),
                     value,
-                    WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+                    WS_TABSTOP.0
+                        | WS_BORDER.0
+                        | ES_AUTOHSCROLL as u32
+                        | if matches!(field, Field::ReadOnly(..)) {
+                            ES_READONLY as u32
+                        } else {
+                            0
+                        },
                     false,
                 )?,
                 px(28),

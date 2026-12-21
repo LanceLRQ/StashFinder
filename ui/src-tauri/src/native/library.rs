@@ -1509,15 +1509,10 @@ impl Desktop {
                     self.selected_volume_for_command()
                 };
                 let folder = if let Some(record) = selected {
-                    (record.row.kind == "folder").then_some((
-                        record.source.id,
-                        record.row.entry,
-                        record.reference.generation,
-                    ))
+                    (record.row.kind == "folder").then_some(record.reference)
                 } else if let Page::Browse(b) = &self.tabs.borrow().active().pane {
-                    b.location().zip(b.directory.as_ref()).and_then(|(p, d)| {
-                        Some((p.volume.id.clone(), p.parent.clone()?, d.generation.clone()))
-                    })
+                    b.directory_reference()
+                        .filter(|_| b.location().is_some_and(|l| l.parent.is_some()))
                 } else {
                     None
                 };

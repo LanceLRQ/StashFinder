@@ -1,4 +1,5 @@
 use super::{controls::*, dialogs, theme::*, *};
+use crate::visuals::library as long;
 use crate::{
     preferences::{Category, FilterPreset, Preferences, ThemeMode},
     visuals,
@@ -73,6 +74,10 @@ const S_CACHE_VIDEOS: usize = 154;
 const S_CACHE_DOCS: usize = 155;
 const S_CACHE_EXTS: usize = 156;
 const S_CACHE_CLEAR: usize = 157;
+const S_LONG_STATS: usize = 158;
+const S_LONG_ENABLE: usize = 159;
+const S_LONG_LIMIT: usize = 162;
+const S_LONG_MANAGE: usize = 163;
 
 const S_ABOUT_TEXT: usize = 160;
 const S_ABOUT_EXIT: usize = 161;
@@ -123,6 +128,9 @@ pub(super) const SETTINGS_PAGES: [&str; 7] = [
 
 #[derive(Clone)]
 pub(super) struct CacheDraft {
+    pub long: Result<long::Status, String>,
+    pub long_limit: String,
+    pub long_enabled: bool,
     pub limit_gb_text: String,
     pub unlimited: bool,
     pub images: bool,
@@ -283,6 +291,8 @@ const SETTINGS_SAVED: u32 = WM_APP + 61;
 
 #[derive(Default)]
 struct SettingsWrite {
+    maintenance: Option<Result<long::Report, String>>,
+    long: Option<long::Settings>,
     automatic: Option<bool>,
     limit: Option<Option<u64>>,
     types: Option<ThumbnailTypes>,
@@ -542,12 +552,57 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
                     return 1;
                 };
                 dlg.saving = None;
+                if let Some(result) = saved.maintenance {
+                    settings_busy(hwnd, false);
+                    match result {
+                        Ok(long::Report {
+                            status,
+                            message,
+                            changed,
+                            confirm: items,
+                        }) => {
+                            if let Ok(h) = GetDlgItem(Some(hwnd), S_LONG_STATS as i32)
+                                && let Ok(lib) = &status.library
+                            {
+                                set_text(h, &long_summary(lib));
+                            }
+                            let summary = temp_summary(&status);
+                            if let Ok(h) = GetDlgItem(Some(hwnd), S_CACHE_STATS as i32) {
+                                set_text(h, &summary);
+                            }
+                            if let Some(cache) = &mut dlg.cache_draft {
+                                cache.long = status.library;
+                                cache.summary = summary;
+                            }
+                            if changed {
+                                dlg.app.reset_visual_cache_view();
+                            }
+                            if items.is_empty() {
+                                info(hwnd, "图片缓存", &message);
+                            } else if confirm(
+                                hwnd,
+                                "清理失效缩略图",
+                                &format!("{message}\r\n\r\n复核并删除仍然失效的图片？"),
+                            ) {
+                                run_maintenance(hwnd, dlg, long::Operation::Remove(items));
+                            }
+                        }
+                        Err(e) => info(hwnd, "维护未完成", &e),
+                    }
+                    return 1;
+                }
                 let outcome = dlg.outcome.get_or_insert_default();
                 if let Some(enabled) = saved.automatic {
                     dlg.auto_initial = Ok(enabled);
                     outcome.auto_changed = true;
                 }
                 if let Some(cache) = &mut dlg.cache_draft {
+                    if let Some(settings) = saved.long
+                        && let Ok(status) = &mut cache.long
+                    {
+                        status.settings = settings;
+                        outcome.cache_changed = true;
+                    }
                     if let Some(limit) = saved.limit {
                         cache.initial_limit_bytes = limit;
                         outcome.cache_changed = true;
@@ -680,28 +735,42 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
                         }
                         1
                     }
+                    S_LONG_ENABLE => {
+                        if let Ok(chk) = GetDlgItem(Some(hwnd), S_LONG_ENABLE as i32)
+                            && checked(chk)
+                            && let Some(cache) = &dlg.cache_draft
+                            && let Ok(status) = &cache.long
+                            && !status.settings.enabled
+                        {
+                            let free = status
+                                .free
+                                .map(library::bytes)
+                                .unwrap_or_else(|| "未知".into());
+                            if !confirm(
+                                hwnd,
+                                "开启长期离线缩略图库",
+                                &format!(
+                                    "长期图片可能占用较多空间，拔掉硬盘后仍可在本机查看。仅保存手动选择的图片，不会自动淘汰。\r\n\r\n{}\r\n所在盘剩余 {free}。上限仅限制图片大小，不会提前占用磁盘。",
+                                    status.path.display()
+                                ),
+                            ) {
+                                check(chk, false);
+                            }
+                        }
+                        1
+                    }
+                    S_LONG_MANAGE => {
+                        sync_settings_from_controls(hwnd, dlg);
+                        manage_library(hwnd, dlg);
+                        1
+                    }
                     S_CACHE_CLEAR => {
                         if confirm(
                             hwnd,
                             "清空图片缓存",
-                            "删除图片缓存中的缩略图？离线图片需要重新生成后才能预览。",
+                            "清空临时浏览缓存？未长期保留的离线图片将无法预览。长期库不受影响。",
                         ) {
-                            let visuals = dlg.app.visuals.clone();
-                            let paths = dlg.app.visual_paths();
-                            let res = dlg.app.runtime.block_on(async move {
-                                visuals::cache_clear(&visuals, paths, |_| {}).await
-                            });
-                            match res {
-                                Ok(_) => {
-                                    if let Ok(st) = GetDlgItem(Some(hwnd), S_CACHE_STATS as i32) {
-                                        set_text(st, "已清空本地图片缓存（0 项 · 0.00 GB）");
-                                    }
-                                    if let Some(c) = dlg.cache_draft.as_mut() {
-                                        c.summary = "已清空本地图片缓存（0 项 · 0.00 GB）".into();
-                                    }
-                                }
-                                Err(e) => info(hwnd, "清空图片缓存失败", &e),
-                            }
+                            run_maintenance(hwnd, dlg, long::Operation::ClearTemporary);
                         }
                         1
                     }
@@ -1268,7 +1337,7 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
             hwnd,
             S_CACHE_CLEAR,
             w!("BUTTON"),
-            "清空本地图片缓存…",
+            "清空临时缓存…",
             WS_TABSTOP.0,
             font,
             rx,
@@ -1278,6 +1347,79 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
         )?;
         enable(clear, ok);
         p5.push(clear);
+        y += px(44);
+        let long = draft.as_ref().and_then(|d| d.long.as_ref().ok());
+        let summary = match draft.as_ref().map(|d| &d.long) {
+            Some(Ok(status)) => long_summary(status),
+            Some(Err(e)) => format!("长期库读取失败，{e}"),
+            None => "长期库状态未知".into(),
+        };
+        p5.push(make_ctrl(
+            hwnd,
+            S_LONG_STATS,
+            w!("STATIC"),
+            &summary,
+            0,
+            font,
+            rx,
+            y,
+            rw,
+            px(38),
+        )?);
+        y += px(40);
+        let on = make_ctrl(
+            hwnd,
+            S_LONG_ENABLE,
+            w!("BUTTON"),
+            "允许长期保存",
+            WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            font,
+            rx,
+            y + px(2),
+            px(124),
+            px(24),
+        )?;
+        check(on, long.is_some_and(|s| s.settings.enabled));
+        p5.push(make_ctrl(
+            hwnd,
+            0,
+            w!("STATIC"),
+            "上限（GB）",
+            0,
+            font,
+            rx + px(134),
+            y + px(4),
+            px(86),
+            px(24),
+        )?);
+        let limit = make_ctrl(
+            hwnd,
+            S_LONG_LIMIT,
+            w!("EDIT"),
+            draft.as_ref().map_or("", |d| &d.long_limit),
+            WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+            font,
+            rx + px(222),
+            y,
+            px(92),
+            px(28),
+        )?;
+        let manage = make_ctrl(
+            hwnd,
+            S_LONG_MANAGE,
+            w!("BUTTON"),
+            "管理空间…",
+            WS_TABSTOP.0,
+            font,
+            rx + px(330),
+            y,
+            px(112),
+            px(28),
+        )?;
+        for c in [on, limit, manage] {
+            enable(c, long.is_some());
+            p5.push(c);
+        }
     }
 
     // --- Page 6: About & Diagnostics ---
@@ -1686,6 +1828,12 @@ fn sync_settings_from_controls(hwnd: HWND, dlg: &mut SettingsDialog<'_>) {
             dlg.auto_draft = Some(checked(h));
         }
         if let Some(cache) = dlg.cache_draft.as_mut() {
+            if let Ok(h) = GetDlgItem(Some(hwnd), S_LONG_LIMIT as i32) {
+                cache.long_limit = text(h);
+            }
+            if let Ok(h) = GetDlgItem(Some(hwnd), S_LONG_ENABLE as i32) {
+                cache.long_enabled = checked(h);
+            }
             if let Ok(h) = GetDlgItem(Some(hwnd), S_CACHE_LIMIT as i32) {
                 cache.limit_gb_text = text(h);
             }
@@ -1705,6 +1853,159 @@ fn sync_settings_from_controls(hwnd: HWND, dlg: &mut SettingsDialog<'_>) {
                 cache.extensions_text = text(h);
             }
         }
+    }
+}
+
+pub(super) fn temp_summary(data: &visuals::CacheStatus) -> String {
+    let stats = &data.stats;
+    let free = stats
+        .free_bytes
+        .map(library::bytes)
+        .unwrap_or_else(|| "未知".into());
+    let mut text = format!(
+        "临时浏览缓存　{} 张 · 已用 {} · 所在盘剩余 {free}",
+        stats.files,
+        library::bytes(stats.used_bytes)
+    );
+    if data.waiting > 0 || data.active > 0 {
+        text.push_str(&format!(
+            "\r\n等待 {} · 处理中 {}",
+            data.waiting, data.active
+        ));
+    }
+    text
+}
+fn long_summary(status: &long::Status) -> String {
+    let stats = &status.stats;
+    format!(
+        "长期离线缩略图库　{} 张 · 已用 {} · 可回收 {}",
+        stats.count,
+        library::bytes(stats.used as u64),
+        library::bytes((stats.allocated - stats.used) as u64)
+    )
+}
+fn manage_library(hwnd: HWND, dlg: &mut SettingsDialog<'_>) {
+    let Some(cache) = &dlg.cache_draft else {
+        return;
+    };
+    let Ok(status) = &cache.long else { return };
+    if !matches!(cache.library_change(), Ok(None)) {
+        info(
+            hwnd,
+            "管理空间",
+            "请先保存长期缩略图库设置，或还原未保存的更改。",
+        );
+        return;
+    }
+    let stats = &status.stats;
+    let mut choices = vec![
+        "检查完整性".to_string(),
+        "整理空间".into(),
+        "清理失效图片（两区）…".into(),
+        format!(
+            "清空长期库 · {} 张 · {}",
+            stats.count,
+            library::bytes(stats.used as u64)
+        ),
+    ];
+    choices.extend(stats.groups.iter().map(|g| {
+        format!(
+            "清理 {} · {} · {} 张 · {}",
+            g.label,
+            g.filesystem.chars().take(8).collect::<String>(),
+            g.count,
+            library::bytes(g.bytes as u64)
+        )
+    }));
+    let fields = [
+        Field::Choice("操作", choices.clone(), 0),
+        Field::ReadOnly("存放位置", status.path.display().to_string()),
+    ];
+    let title = format!(
+        "长期库 · 容器 {} · 可回收 {}",
+        library::bytes(stats.allocated as u64),
+        library::bytes((stats.allocated - stats.used) as u64)
+    );
+    let Ok(Some(mut values)) = form(hwnd, &title, &fields) else {
+        return;
+    };
+    let index = values.choice();
+    let op = match index {
+        0 => long::Operation::Check,
+        1 => {
+            if !confirm(
+                hwnd,
+                "整理空间",
+                "逐块校验并重写含空洞的容器，整理时最多需要额外 256 MiB。继续？",
+            ) {
+                return;
+            }
+            long::Operation::Compact
+        }
+        2 => long::Operation::Preview,
+        _ => {
+            if !confirm(
+                hwnd,
+                &choices[index],
+                "立即删除所选长期缩略图？离线预览可能无法恢复。不会删除原文件。",
+            ) {
+                return;
+            }
+            long::Operation::Clear(index.checked_sub(4).map(|i| {
+                let g = &stats.groups[i];
+                (g.partition.clone(), g.filesystem.clone())
+            }))
+        }
+    };
+    run_maintenance(hwnd, dlg, op);
+}
+fn run_maintenance(hwnd: HWND, dlg: &mut SettingsDialog<'_>, op: long::Operation) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    dlg.saving = Some(rx);
+    settings_busy(hwnd, true);
+    set_text(hwnd, "正在处理图片缓存…");
+    let target = hwnd.0 as usize;
+    let visuals = dlg.app.visuals.clone();
+    let paths = dlg.app.visual_paths();
+    dlg.app.runtime.spawn(async move {
+        let result = long::maintain(&visuals, paths, op).await;
+        if tx
+            .send(SettingsWrite {
+                maintenance: Some(result),
+                ..Default::default()
+            })
+            .is_ok()
+        {
+            // SAFETY: The live dialog owns the receiving channel. No pointer is transferred.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(target as *mut _)),
+                    SETTINGS_SAVED,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
+    });
+}
+impl CacheDraft {
+    fn library_change(&self) -> Result<Option<long::Settings>> {
+        let Ok(old) = &self.long else { return Ok(None) };
+        let bytes = self
+            .long_limit
+            .trim()
+            .parse::<f64>()
+            .context("长期库容量上限需要填写数字")?
+            * long::GB as f64;
+        ensure!(
+            (1.0..=9_007_199_254_740_991.0).contains(&bytes),
+            "长期库上限必须为有效正数"
+        );
+        let settings = long::Settings {
+            enabled: self.long_enabled,
+            limit: bytes.round() as i64,
+        };
+        Ok((settings != old.settings).then_some(settings))
     }
 }
 
@@ -1757,6 +2058,18 @@ fn commit_settings_draft(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> bool {
     let auto_dirty = match (&dlg.auto_initial, dlg.auto_draft) {
         (Ok(old), Some(new)) if *old != new => Some(new),
         _ => None,
+    };
+    let long_change = match dlg
+        .cache_draft
+        .as_ref()
+        .map(CacheDraft::library_change)
+        .transpose()
+    {
+        Ok(settings) => settings.flatten(),
+        Err(e) => {
+            info(hwnd, "长期库设置无效", &e.to_string());
+            return false;
+        }
     };
     let (limit_change, types_change) = match &dlg.cache_draft {
         Some(draft) => match parse_cache_commit(draft) {
@@ -1813,7 +2126,11 @@ fn commit_settings_draft(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> bool {
         }
     }
 
-    if auto_dirty.is_none() && limit_change.is_none() && types_change.is_none() {
+    if long_change.is_none()
+        && auto_dirty.is_none()
+        && limit_change.is_none()
+        && types_change.is_none()
+    {
         return true;
     }
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1830,6 +2147,12 @@ fn commit_settings_draft(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> bool {
                     .await
                     .context("保存自动更新设置失败")?;
                 saved.automatic = Some(enabled);
+            }
+            if let Some(settings) = long_change {
+                long::configure(&visuals, paths.clone(), settings)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                saved.long = Some(settings);
             }
             if let Some(limit) = limit_change {
                 visuals::cache_limit(&visuals, paths.clone(), limit, |_| {})
@@ -3103,6 +3426,9 @@ impl ActivityDialog<'_> {
                         job.unsupported,
                         job.failed
                     );
+                    if job.permanent {
+                        stats.push_str(&format!(" · 转存 {}", job.promoted));
+                    }
                     if job.analysing {
                         stats.push_str(&format!(
                             " · 视频 {} · 其他 {} · 未识别 {}",
@@ -3621,6 +3947,9 @@ mod tests {
     #[test]
     fn cache_draft_validation_rejects_non_numeric_limit_and_accepts_unlimited() {
         let base = CacheDraft {
+            long: Err(String::new()),
+            long_limit: String::new(),
+            long_enabled: false,
             limit_gb_text: "not-a-number".into(),
             unlimited: false,
             images: true,

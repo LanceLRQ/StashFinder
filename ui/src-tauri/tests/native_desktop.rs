@@ -369,6 +369,30 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         );
         let cat_list = GetDlgItem(Some(dialog), 110).expect("categories list in settings");
         assert!(IsWindowVisible(cat_list).as_bool());
+        SendMessageW(categories, LB_SETCURSEL, Some(WPARAM(5)), None);
+        SendMessageW(
+            dialog,
+            WM_COMMAND,
+            Some(WPARAM(((LBN_SELCHANGE as usize) << 16) | 10)),
+            Some(LPARAM(categories.0 as isize)),
+        );
+        let control = |id| GetDlgItem(Some(dialog), id).unwrap();
+        for id in [150, 151, 157, 158, 159, 162, 163] {
+            assert!(
+                IsWindowVisible(control(id)).as_bool(),
+                "missing cache control {id}"
+            );
+        }
+        assert!(rect(control(157)).bottom <= rect(control(158)).top);
+        assert!(rect(control(158)).bottom <= rect(control(159)).top);
+        assert!(rect(control(159)).right <= rect(control(162)).left);
+        assert!(rect(control(162)).right <= rect(control(163)).left);
+        assert!(rect(control(163)).right < rect(dialog).right);
+        assert!(rect(control(163)).bottom < rect(control(IDOK.0)).top);
+        assert_eq!(
+            rect(control(162)).bottom - rect(control(162)).top,
+            rect(control(163)).bottom - rect(control(163)).top
+        );
         PostMessageW(
             Some(dialog),
             WM_COMMAND,

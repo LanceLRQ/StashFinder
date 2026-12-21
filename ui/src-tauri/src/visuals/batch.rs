@@ -42,6 +42,8 @@ pub struct BatchStatus {
     pub state: BatchState,
     pub total: Option<usize>,
     pub saved: usize,
+    pub promoted: usize,
+    pub permanent: bool,
     pub skipped: usize,
     pub unsupported: usize,
     pub analysing: bool,
@@ -56,11 +58,12 @@ pub struct BatchStatus {
 #[derive(Default)]
 pub(super) struct Batch(Mutex<Option<BatchStatus>>);
 impl Batch {
-    fn lock(&self) -> MutexGuard<'_, Option<BatchStatus>> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, Option<BatchStatus>> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
-    pub(super) fn cancel(&self) {
+    pub(super) fn cancel_temporary(&self) {
         if let Some(job) = self.lock().as_mut()
+            && !job.permanent
             && !job.state.finished()
         {
             job.state = BatchState::Cancelling;
@@ -96,6 +99,10 @@ pub async fn start(
     changed: impl FnOnce() + Send + 'static,
 ) -> Result<(), String> {
     let shared = state.0.clone();
+    if options.permanent && options.thumbnails && !paths.library_settings().is_ok_and(|s| s.enabled)
+    {
+        return Err("请先开启长期离线缩略图库".into());
+    }
     let probe = options
         .analyse
         .then(|| {
@@ -134,6 +141,8 @@ pub async fn start(
         state: BatchState::Running,
         total: None,
         saved: 0,
+        promoted: 0,
+        permanent: options.permanent && options.thumbnails,
         skipped: 0,
         unsupported: 0,
         analysing: options.analyse,
@@ -195,7 +204,7 @@ pub async fn start(
             } else {
                 BatchState::Completed
             };
-            job.saved
+            job.saved + job.promoted
         };
         if saved > 0 {
             changed();
@@ -212,6 +221,8 @@ pub struct BatchOptions {
     pub folder: Option<Vec<u8>>,
     pub generation: Option<String>,
     pub label: String,
+    #[serde(default)]
+    pub permanent: bool,
     pub rebuild: bool,
     #[serde(default)]
     pub analyse: bool,
@@ -276,6 +287,7 @@ async fn run(
     let label = shared.batch.lock().as_ref().unwrap().label.clone();
     let mut offset = 0;
     let mut total = None;
+    let mut rebuilt = std::collections::HashSet::new();
     while wait(&shared.batch).await && total != Some(offset) {
         let page = match fetch(total.map(|_| offset)).await? {
             Response::ThumbnailCounting => {
@@ -421,6 +433,22 @@ async fn run(
                     }
                     break;
                 }
+                // Rebuild once per proven object version, even if the plan includes multiple links.
+                let object = if rebuild && record.target.file.thumbnail_proof().is_some() {
+                    Some(file_key(&record, Kind::Thumbnail, THUMBNAIL_SIZE)?)
+                } else {
+                    None
+                };
+                if object.is_some_and(|key| rebuilt.contains(&key)) {
+                    let mut slot = shared.batch.lock();
+                    let job = slot.as_mut().unwrap();
+                    if analysis_failed {
+                        job.failed += 1;
+                    } else {
+                        job.skipped += 1;
+                    }
+                    break;
+                }
                 let permit = shared.slots.clone().acquire_owned().await?;
                 let cache_paths = paths.clone();
                 let shared_for_item = shared.clone();
@@ -433,17 +461,24 @@ async fn run(
                 if let Err(error) = &outcome {
                     log_error(paths, &label, Some(&record.target.file.relative), error);
                 }
+                if let Some(key) = object
+                    && matches!(outcome, Ok(Outcome::Saved))
+                {
+                    rebuilt.insert(key);
+                }
                 let offline = matches!(outcome, Ok(Outcome::Offline));
                 {
                     let mut slot = shared.batch.lock();
                     let job = slot.as_mut().unwrap();
                     match outcome {
-                        Ok(Outcome::Saved | Outcome::Skipped | Outcome::Unsupported)
-                            if analysis_failed =>
-                        {
-                            job.failed += 1
-                        }
+                        Ok(
+                            Outcome::Saved
+                            | Outcome::Promoted
+                            | Outcome::Skipped
+                            | Outcome::Unsupported,
+                        ) if analysis_failed => job.failed += 1,
                         Ok(Outcome::Saved) => job.saved += 1,
+                        Ok(Outcome::Promoted) => job.promoted += 1,
                         Ok(Outcome::Skipped) => job.skipped += 1,
                         Ok(Outcome::Unsupported) => job.unsupported += 1,
                         Ok(reason @ (Outcome::Quota | Outcome::Full)) => {
@@ -498,6 +533,7 @@ fn log_error(paths: &Paths, label: &str, relative: Option<&[u16]>, error: &str) 
 #[derive(Debug, PartialEq)]
 pub(super) enum Outcome {
     Saved,
+    Promoted,
     Skipped,
     Unsupported,
     Quota,
@@ -514,8 +550,9 @@ impl Shared {
         rebuild: bool,
         epoch: u64,
     ) -> Result<Outcome> {
+        let permanent = self.batch.lock().as_ref().is_some_and(|job| job.permanent);
         let active = || {
-            self.epoch.load(Ordering::Acquire) == epoch
+            (permanent || self.epoch.load(Ordering::Acquire) == epoch)
                 && self.batch.lock().as_ref().is_some_and(|job| {
                     matches!(
                         job.state,
@@ -527,14 +564,25 @@ impl Shared {
             return Ok(Outcome::Interrupted);
         }
         let key = file_key(record, Kind::Thumbnail, THUMBNAIL_SIZE)?;
-        if !rebuild
-            && self.cached(paths, |cache| {
-                Ok(cache.get(key)?.is_some_and(|bytes| {
-                    bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.ends_with(b"IEND\xaeB\x60\x82")
-                }))
-            })?
-        {
+        let _guard = self.image_lock(key);
+        if (!permanent || !rebuild) && self.saved(paths, key)?.is_some() {
             return Ok(Outcome::Skipped);
+        }
+        if !rebuild
+            && let Some(bytes) = self
+                .temporary(paths, record, THUMBNAIL_SIZE)?
+                .filter(|b| super::library::valid_png(b))
+        {
+            if !permanent {
+                return Ok(Outcome::Skipped);
+            }
+            return self.keep(paths, record, &bytes, active).map(|result| {
+                if result == Outcome::Saved {
+                    Outcome::Promoted
+                } else {
+                    result
+                }
+            });
         }
         ensure!(record.online, "分区离线");
         let extracted = if rebuild || record.target.file.content_version.is_some() {
@@ -558,6 +606,9 @@ impl Shared {
         {
             job.state = BatchState::Running;
         }
+        if permanent {
+            return self.keep(paths, record, &bytes, active);
+        }
         self.cached(paths, |cache| {
             if !active() {
                 return Ok(Outcome::Interrupted);
@@ -571,7 +622,7 @@ impl Shared {
             {
                 return Ok(Outcome::Full);
             }
-            match cache.put(key, &bytes) {
+            match cache.put_thumbnail(key, &bytes, record.target.file.thumbnail_proof()) {
                 Ok(_) => Ok(Outcome::Saved),
                 Err(error)
                     if error.chain().any(|cause| {
@@ -610,6 +661,8 @@ mod tests {
             state: BatchState::Running,
             total: None,
             saved: 0,
+            promoted: 0,
+            permanent: false,
             skipped: 0,
             unsupported: 0,
             analysing: false,
@@ -663,8 +716,8 @@ mod tests {
         assert!(public.get("error").is_none());
     }
 
-    #[test]
-    fn windows_batch_reuses_and_rebuilds_one_png_then_reopens_it_without_the_source() {
+    #[tokio::test]
+    async fn windows_batch_reuses_and_rebuilds_one_png_then_reopens_it_without_the_source() {
         let temp = tempfile::tempdir().unwrap();
         let paths = paths(&temp);
         let source = temp.path().join("source");
@@ -700,13 +753,16 @@ mod tests {
         });
         row.target.file.relative = "sample.bmp".encode_utf16().collect();
 
-        let shared = Shared::new(Arc::new(WindowsProvider));
+        let shared = Arc::new(Shared::new(Arc::new(WindowsProvider)));
+        row.target.file.thumbnail_base = Some(0);
         *shared.batch.lock() = Some(BatchStatus {
             partition_id: "p".into(),
             label: "Photos".into(),
             state: BatchState::Running,
             total: Some(1),
             saved: 0,
+            promoted: 0,
+            permanent: false,
             skipped: 0,
             unsupported: 0,
             analysing: false,
@@ -768,11 +824,50 @@ mod tests {
             shared.prebuild(&paths, &row, true, 0).unwrap(),
             Outcome::Saved
         );
+        let mut link = row.target.file.clone();
+        fs::hard_link(&sample, source.join("link.bmp")).unwrap();
+        link.relative = "link.bmp".encode_utf16().collect();
+        link.reference.entry = vec![8];
+        run(
+            &shared,
+            &paths,
+            ThumbnailTypes::default(),
+            true,
+            None,
+            0,
+            async |offset| {
+                if offset.is_none() {
+                    return Ok(Response::ThumbnailCount(2));
+                }
+                Ok(Response::ThumbnailPage(Box::new(
+                    stashfinder_core::file_operations::ThumbnailPage {
+                        analyse_indices: vec![],
+                        files: vec![row.target.file.clone(), link.clone()],
+                        unavailable: 0,
+                        mounts: vec![],
+                        volume: row.target.volume.clone(),
+                        identity: row.target.identity.clone(),
+                        partition_name: "Photos".into(),
+                    },
+                )))
+            },
+        )
+        .await
+        .unwrap();
+        {
+            let slot = shared.batch.lock();
+            let result = slot.as_ref().unwrap();
+            assert_eq!((result.saved, result.skipped), (1, 1));
+        }
+        let mut changed = row.clone();
+        changed.target.file.size = Some(1);
+        assert!(shared.prebuild(&paths, &changed, true, 0).is_err());
         fs::rename(&source, temp.path().join("detached")).unwrap();
         assert_eq!(
             shared.prebuild(&paths, &row, true, 0).unwrap(),
             Outcome::Offline
         );
+        let previous = shared.batch.lock().take();
         drop(shared);
         row.online = false;
         let restarted = Shared::new(Arc::new(WindowsProvider));
@@ -786,5 +881,56 @@ mod tests {
             assert_eq!(image.data_url, expected);
         }
         assert_eq!(restarted.status(&paths).unwrap().stats.files, 2);
+
+        use super::super::library::{Operation, maintain};
+        let visuals = Visuals(Arc::new(restarted));
+        let shared = &visuals.0;
+        *shared.batch.lock() = previous;
+        // Promote the already cached image while its source is physically detached.
+        let mut settings = super::super::library::Settings {
+            enabled: true,
+            limit: 1,
+        };
+        shared.configure(&paths, settings).unwrap();
+        shared.batch.lock().as_mut().unwrap().permanent = true;
+        assert_eq!(
+            shared.prebuild(&paths, &row, false, 0).unwrap(),
+            Outcome::Quota
+        );
+        assert_eq!(
+            shared.cached(&paths, |c| c.get(key)).unwrap(),
+            Some(rebuilt.clone())
+        );
+        assert!(
+            maintain(&visuals, paths.clone(), Operation::Compact)
+                .await
+                .is_err()
+        );
+        shared.batch.lock().as_mut().unwrap().state = BatchState::Quota;
+        assert!(
+            maintain(&visuals, paths.clone(), Operation::Compact)
+                .await
+                .is_ok()
+        );
+        control(&visuals, BatchAction::Resume);
+        settings.limit = 12_000_000_000;
+        shared.configure(&paths, settings).unwrap();
+        assert_eq!(
+            shared.prebuild(&paths, &row, false, 0).unwrap(),
+            Outcome::Promoted
+        );
+        assert_eq!(
+            shared.prebuild(&paths, &row, false, 0).unwrap(),
+            Outcome::Skipped
+        );
+        shared.clear(&paths, |_| {}).unwrap();
+        assert_eq!(
+            shared.prebuild(&paths, &row, false, 0).unwrap(),
+            Outcome::Skipped
+        );
+        drop(visuals);
+        let reopened = Shared::new(Arc::new(WindowsProvider));
+        assert_eq!(reopened.saved(&paths, key).unwrap(), Some(rebuilt));
+        assert_eq!(reopened.status(&paths).unwrap().stats.files, 0);
     }
 }

@@ -535,6 +535,7 @@ impl Desktop {
                     "工具(&T)",
                     &[
                         (library::ANALYZE, "分析文件…"),
+                        (images::KEEP_THUMBNAIL, "长期保留此缩略图"),
                         (images::REBUILD_THUMBNAIL, "使用 FFmpeg 补建缩略图…"),
                         (library::BATCH, "分析与缩略图进度…"),
                         (0, ""),
@@ -1241,6 +1242,7 @@ impl Desktop {
             TREE | BREADCRUMBS | PREVIEW => self.change_visibility(id),
             SHOW => self.restore(),
             images::REBUILD_THUMBNAIL => self.rebuild_thumbnail(),
+            images::KEEP_THUMBNAIL => self.keep_thumbnail(),
             id if (inspector::INSPECTOR_ACT_BASE..inspector::INSPECTOR_ACT_BASE + 3)
                 .contains(&id) =>
             {

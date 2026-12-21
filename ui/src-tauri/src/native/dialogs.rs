@@ -618,27 +618,20 @@ impl Desktop {
                 };
                 let cache = match cache_res {
                     Ok(Ok(data)) => {
+                        let summary = modals::temp_summary(&data);
                         let stats = data.stats;
                         let types = data.thumbnail_types;
-                        let free_str = stats.free_bytes.map_or("未知".into(), |bytes| {
-                            format!("{:.2} GB", bytes as f64 / 1_000_000_000.0)
-                        });
-                        let mut summary = format!(
-                            "{} 项 · 已用 {:.2} GB · 所在盘剩余 {}",
-                            stats.files,
-                            stats.used_bytes as f64 / 1_000_000_000.0,
-                            free_str
-                        );
-                        if data.waiting > 0 || data.active > 0 {
-                            summary.push_str(&format!(
-                                "\r\n等待 {} · 处理中 {}",
-                                data.waiting, data.active
-                            ));
-                        }
                         Ok(modals::CacheDraft {
-                            limit_gb_text: stats.limit_bytes.map_or(String::new(), |n| {
-                                format!("{:.2}", n as f64 / 1_000_000_000.0)
-                            }),
+                            long_enabled: data.library.as_ref().is_ok_and(|s| s.settings.enabled),
+                            long_limit: data
+                                .library
+                                .as_ref()
+                                .map(|s| (s.settings.limit as f64 / 1e9).to_string())
+                                .unwrap_or_default(),
+                            long: data.library,
+                            limit_gb_text: stats
+                                .limit_bytes
+                                .map_or(String::new(), |n| (n as f64 / 1e9).to_string()),
                             unlimited: stats.limit_bytes.is_none(),
                             images: types.images,
                             videos: types.videos,
@@ -860,6 +853,13 @@ impl Desktop {
                 (files::HISTORY, search),
                 (files::CANCEL_EXPORT, self.exporting.active()),
                 (library::CANCEL_OPERATION, self.file_operation_active()),
+                (
+                    images::KEEP_THUMBNAIL,
+                    file && self
+                        .single()
+                        .and_then(|i| self.record(i))
+                        .is_some_and(|r| r.row.kind != "folder"),
+                ),
                 (
                     images::REBUILD_THUMBNAIL,
                     file && self

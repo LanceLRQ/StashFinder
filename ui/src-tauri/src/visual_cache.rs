@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use stashfinder_core::file_operations::ThumbnailTypes;
+use stashfinder_core::file_operations::{ThumbnailProof, ThumbnailTypes};
 use std::{
     collections::HashMap,
     fs,
@@ -13,10 +13,18 @@ use std::{
 pub const DEFAULT_LIMIT: u64 = 2_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Key([u8; 32]);
+pub struct Key(pub(crate) [u8; 32]);
 impl Key {
     pub fn new(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
+    }
+    pub fn thumbnail(proof: &ThumbnailProof, size: u32) -> Result<Self> {
+        Ok(Self::new(&serde_json::to_vec(&(
+            "v2",
+            "thumbnail",
+            size,
+            proof,
+        ))?))
     }
     fn filename(self) -> String {
         let hex: String = self.0.iter().map(|b| format!("{b:02x}")).collect();
@@ -68,7 +76,46 @@ pub struct Progress {
     pub limit_bytes: Option<u64>,
 }
 
+// Canonical v2 PNGs can be reviewed after restart without storing any source path.
+fn proof_name(proof: &ThumbnailProof) -> Option<String> {
+    for id in [&proof.partition_id, &proof.filesystem_id] {
+        if id.is_empty()
+            || id.len() > 36
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        {
+            return None;
+        }
+    }
+    Some(format!(
+        "v2.{}.{}.{}.{}.{}.png",
+        proof.partition_id,
+        proof.filesystem_id,
+        proof.frn,
+        proof.base,
+        proof
+            .version
+            .map_or_else(|| "none".into(), |v| v.to_string())
+    ))
+}
+fn parse_proof(name: &str) -> Option<ThumbnailProof> {
+    let mut parts = name.strip_prefix("v2.")?.strip_suffix(".png")?.split('.');
+    let proof = ThumbnailProof {
+        partition_id: parts.next()?.into(),
+        filesystem_id: parts.next()?.into(),
+        frn: parts.next()?.parse().ok()?,
+        base: parts.next()?.parse().ok()?,
+        version: match parts.next()? {
+            "none" => None,
+            v => Some(v.parse().ok()?),
+        },
+    };
+    (proof_name(&proof)?.as_str() == name).then_some(proof)
+}
 struct Entry {
+    name: String,
+    proof: Option<ThumbnailProof>,
     bytes: u64,
     touched: SystemTime,
 }
@@ -106,7 +153,13 @@ impl Cache {
             if !item.file_type()?.is_file() {
                 continue;
             }
-            let Some(key) = Key::from_filename(&item.file_name().to_string_lossy()) else {
+            let name = item.file_name().to_string_lossy().into_owned();
+            let proof = parse_proof(&name);
+            let key = if let Some(p) = &proof {
+                Key::thumbnail(p, crate::visuals::THUMBNAIL_SIZE)?
+            } else if let Some(k) = Key::from_filename(&name) {
+                k
+            } else {
                 continue;
             };
             let metadata = item.metadata()?;
@@ -114,6 +167,8 @@ impl Cache {
             entries.insert(
                 key,
                 Entry {
+                    name,
+                    proof,
                     bytes: metadata.len(),
                     touched: metadata.modified()?,
                 },
@@ -150,7 +205,7 @@ impl Cache {
         if !self.entries.contains_key(&key) {
             return Ok(None);
         }
-        let path = self.root.join(key.filename());
+        let path = self.root.join(&self.entries[&key].name);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -167,7 +222,26 @@ impl Cache {
         self.entries.get_mut(&key).unwrap().touched = self.clock;
         Ok(Some(bytes))
     }
+    pub fn candidates(&self) -> Vec<(Key, ThumbnailProof, u64)> {
+        self.entries
+            .iter()
+            .filter_map(|(key, e)| Some((*key, e.proof.clone()?, e.bytes)))
+            .collect()
+    }
+    #[cfg(test)]
     pub fn put(&mut self, key: Key, bytes: &[u8]) -> Result<bool> {
+        self.put_thumbnail(key, bytes, None)
+    }
+    pub fn put_thumbnail(
+        &mut self,
+        key: Key,
+        bytes: &[u8],
+        proof: Option<ThumbnailProof>,
+    ) -> Result<bool> {
+        let name = proof
+            .as_ref()
+            .and_then(proof_name)
+            .unwrap_or_else(|| key.filename());
         if self
             .settings
             .limit_bytes
@@ -180,7 +254,7 @@ impl Cache {
         temporary.write_all(bytes)?;
         temporary.as_file().sync_all()?;
         temporary
-            .persist(self.root.join(key.filename()))
+            .persist(self.root.join(&name))
             .map_err(|e| e.error)
             .context("无法保存图片缓存")?;
         if let Some(old) = self.entries.remove(&key) {
@@ -191,6 +265,8 @@ impl Cache {
         self.entries.insert(
             key,
             Entry {
+                name,
+                proof,
                 bytes: bytes.len() as u64,
                 touched: self.clock,
             },
@@ -240,9 +316,9 @@ impl Cache {
     pub fn clear(&mut self, progress: impl FnMut(Progress)) -> Result<()> {
         self.trim(0, progress)
     }
-    fn remove(&mut self, key: Key) -> Result<()> {
+    pub fn remove(&mut self, key: Key) -> Result<()> {
         if let Some(entry) = self.entries.get(&key) {
-            match fs::remove_file(self.root.join(key.filename())) {
+            match fs::remove_file(self.root.join(&entry.name)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error).context("无法整理图片缓存"),
@@ -310,6 +386,28 @@ fn validate_limit(limit: Option<u64>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_proof_survives_restart_and_legacy_entries_stay_unclassified() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Cache::open(dir.path().join("temp"), dir.path().join("config")).unwrap();
+        let proof = ThumbnailProof {
+            partition_id: "p".into(),
+            filesystem_id: "fs".into(),
+            frn: u64::MAX,
+            base: i64::MIN,
+            version: Some(0),
+        };
+        let key = Key::thumbnail(&proof, 512).unwrap();
+        let mut db = open();
+        db.put_thumbnail(key, b"test", Some(proof.clone())).unwrap();
+        db.put(Key::new(b"old"), b"before").unwrap();
+        drop(db);
+        let mut db = open();
+        assert_eq!(db.candidates(), vec![(key, proof, 4)]);
+        db.remove(key).unwrap();
+        assert_eq!(open().stats().files, 1);
+    }
 
     #[test]
     fn persisted_unlimited_keeps_preexisting_pngs() {

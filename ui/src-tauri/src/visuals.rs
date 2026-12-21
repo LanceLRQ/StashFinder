@@ -3,7 +3,8 @@ use crate::visual_cache::{Cache, Key, Progress, Stats};
 mod analysis;
 pub mod batch;
 pub mod ffmpeg;
-const THUMBNAIL_SIZE: u32 = 512;
+pub mod library;
+pub(crate) const THUMBNAIL_SIZE: u32 = 512;
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,19 @@ trait Provider: Send + Sync {
     fn rebuild_thumbnail(&self, target: &PreparedTarget, size: u32) -> Result<Option<Vec<u8>>>;
 }
 struct WindowsProvider;
+fn verify_thumbnail(target: &PreparedTarget) -> Result<PathBuf> {
+    let path = verify(target, false)?;
+    let info = stashfinder_windows::file_operations::inspect(&path)?;
+    ensure!(
+        target.file.size.is_none_or(|s| info.size == Some(s))
+            && target
+                .file
+                .modified
+                .is_none_or(|m| info.modified == Some(m)),
+        "文件与索引不一致，请同步后重试"
+    );
+    Ok(path)
+}
 impl Provider for WindowsProvider {
     fn type_icon(&self, name: &str, folder: bool, size: u32) -> Result<Vec<u8>> {
         stashfinder_windows::visuals::type_icon(name, folder, size)
@@ -95,9 +109,9 @@ impl Provider for WindowsProvider {
         Ok(image)
     }
     fn rebuild_thumbnail(&self, target: &PreparedTarget, size: u32) -> Result<Option<Vec<u8>>> {
-        let path = verify(target, false)?;
+        let path = verify_thumbnail(target)?;
         let image = stashfinder_windows::visuals::rebuild_thumbnail(&path, size)?;
-        verify(target, false)?;
+        verify_thumbnail(target)?;
         Ok(image)
     }
     fn thumbnail(
@@ -106,13 +120,21 @@ impl Provider for WindowsProvider {
         size: u32,
         cached_only: bool,
     ) -> Result<Option<Vec<u8>>> {
-        let path = verify(target, false)?;
+        let path = verify_thumbnail(target)?;
         let image = stashfinder_windows::visuals::thumbnail(&path, size, cached_only)?;
-        verify(target, false)?;
+        verify_thumbnail(target)?;
         Ok(image)
     }
 }
 fn file_key(record: &VisualRecord, kind: Kind, size: u32) -> Result<Key> {
+    if matches!(kind, Kind::Thumbnail)
+        && let Some(proof) = record.target.file.thumbnail_proof()
+    {
+        return Key::thumbnail(&proof, size);
+    }
+    legacy_key(record, kind, size)
+}
+fn legacy_key(record: &VisualRecord, kind: Kind, size: u32) -> Result<Key> {
     let file = &record.target.file;
     let mut fields = serde_json::json!({
         "version": 1, "kind": kind, "size": size,
@@ -126,6 +148,8 @@ fn file_key(record: &VisualRecord, kind: Kind, size: u32) -> Result<Key> {
     Ok(Key::new(&serde_json::to_vec(&fields)?))
 }
 struct Shared {
+    library: Mutex<library::Storage>,
+    locks: [Mutex<()>; 32],
     batch: batch::Batch,
     cache: Mutex<Option<Cache>>,
     provider: Arc<dyn Provider>,
@@ -139,6 +163,8 @@ struct Shared {
 impl Shared {
     fn new(provider: Arc<dyn Provider>) -> Self {
         Self {
+            library: Mutex::default(),
+            locks: std::array::from_fn(|_| Mutex::new(())),
             batch: batch::Batch::default(),
             cache: Mutex::new(None),
             provider,
@@ -149,6 +175,11 @@ impl Shared {
             waiting: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
         }
+    }
+    fn image_lock(&self, key: Key) -> std::sync::MutexGuard<'_, ()> {
+        self.locks[key.0[0] as usize % self.locks.len()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
     fn cached<T>(
         &self,
@@ -164,6 +195,7 @@ impl Shared {
     fn store(
         &self,
         paths: &Paths,
+        record: &VisualRecord,
         key: Key,
         bytes: &[u8],
         epoch: u64,
@@ -173,7 +205,7 @@ impl Shared {
             if self.epoch.load(Ordering::Acquire) != epoch || cancel.load(Ordering::Acquire) {
                 return Ok(false);
             }
-            cache.put(key, bytes)
+            cache.put_thumbnail(key, bytes, record.target.file.thumbnail_proof())
         })
     }
     fn load_type(&self, name: &str, folder: bool, size: u32, cancel: &AtomicBool) -> Result<Image> {
@@ -208,17 +240,27 @@ impl Shared {
         let canonical_size = THUMBNAIL_SIZE;
         let key = file_key(record, kind, canonical_size)?;
         notify("local_cache");
-        if let Some(bytes) = self.cached(paths, |cache| cache.get(key))? {
+        let _guard = self.image_lock(key);
+        let permanent = self.saved(paths, key);
+        let warning = permanent
+            .as_ref()
+            .err()
+            .map(|e| format!("长期缩略图读取失败，{e:#}"));
+        if let Ok(Some(bytes)) = permanent {
             return Ok(Image::png(&bytes, "local_cache", !record.online, None));
+        }
+        if let Some(bytes) = self.temporary(paths, record, canonical_size)? {
+            return Ok(Image::png(&bytes, "local_cache", !record.online, warning));
         }
         if !record.online {
             if size != canonical_size
-                && let Some(bytes) =
-                    self.cached(paths, |cache| cache.get(file_key(record, kind, size)?))?
+                && let Some(bytes) = self.temporary(paths, record, size)?
             {
                 return Ok(Image::png(&bytes, "local_cache", true, None));
             }
-            return Ok(Image::unavailable("offline", true));
+            let mut image = Image::unavailable("offline", true);
+            image.warning = warning;
+            return Ok(image);
         }
         ensure!(!cancel.load(Ordering::Acquire), "图片请求已取消");
         notify("system_cache");
@@ -251,13 +293,14 @@ impl Shared {
             return Ok(Image::unavailable("unsupported", false));
         };
         let warning = self
-            .store(paths, key, &bytes, epoch, cancel)
+            .store(paths, record, key, &bytes, epoch, cancel)
             .err()
-            .map(|e| format!("{e:#}"));
+            .map(|e| format!("{e:#}"))
+            .or(warning);
         Ok(Image::png(&bytes, source, false, warning))
     }
     fn clear(&self, paths: &Paths, progress: impl FnMut(Progress)) -> Result<()> {
-        self.batch.cancel();
+        self.batch.cancel_temporary();
         self.epoch.fetch_add(1, Ordering::AcqRel);
         for cancel in self
             .requests
@@ -274,6 +317,7 @@ impl Shared {
             Ok((cache.stats(), cache.thumbnail_types().clone()))
         })?;
         Ok(CacheStatus {
+            library: self.library_status(paths).map_err(|e| format!("{e:#}")),
             stats,
             thumbnail_types,
             waiting: self.waiting.load(Ordering::Relaxed),
@@ -289,6 +333,8 @@ impl Default for Visuals {
 }
 #[derive(Serialize)]
 pub struct CacheStatus {
+    #[serde(skip)]
+    pub library: Result<library::Status, String>,
     #[serde(flatten)]
     pub stats: Stats,
     pub thumbnail_types: ThumbnailTypes,
@@ -631,6 +677,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn object_keys_reuse_only_trusted_content_and_still_find_v1() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let paths = paths(&temp);
+        let shared = Shared::new(Arc::new(WindowsProvider));
+        let mut r = record();
+        let file = &mut r.target.file;
+        file.thumbnail_base = Some(0);
+        file.identity = Some(ExpectedIdentity::Ntfs { frn: 42 });
+        let legacy = legacy_key(&r, Kind::Thumbnail, 512)?;
+        let key = |r: &VisualRecord| file_key(r, Kind::Thumbnail, 512).unwrap();
+        let first = key(&r);
+        assert_ne!(legacy, first);
+        shared.cached(&paths, |c| c.put(legacy, b"legacy"))?;
+        assert_eq!(shared.temporary(&paths, &r, 512)?, Some(b"legacy".to_vec()));
+        r.target.file.relative = vec![99];
+        r.target.file.reference.entry = vec![4];
+        assert_eq!(key(&r), first);
+        r.target.file.content_version = Some(0);
+        assert_ne!(key(&r), first);
+        r.target.file.content_version = None;
+        r.target.file.thumbnail_base = Some(1);
+        assert_ne!(key(&r), first);
+        r.target.file.thumbnail_base = Some(0);
+        r.target.file.identity = Some(ExpectedIdentity::Ntfs {
+            frn: 42 + (1 << 48),
+        });
+        assert_ne!(key(&r), first);
+        Ok(())
+    }
     #[test]
     fn system_icons_do_not_create_a_disk_cache() {
         let temp = tempfile::tempdir().unwrap();

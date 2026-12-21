@@ -48,7 +48,7 @@ pub async fn visual_ffmpeg_rebuild(
     reference: EntryRef,
 ) -> Result<(), String> {
     let paths = Paths::from_app(&app).map_err(|error| error.to_string())?;
-    rebuild(&state, paths, request_id, reference).await?;
+    rebuild(&state, paths, request_id, reference, false).await?;
     let _ = app.emit("thumbnail-cache-updated", ());
     Ok(())
 }
@@ -58,6 +58,7 @@ pub async fn rebuild(
     paths: Paths,
     request_id: String,
     reference: EntryRef,
+    permanent: bool,
 ) -> Result<(), String> {
     let shared = state.0.clone();
     let mut work = Work::new(shared.clone(), request_id).map_err(|error| error.to_string())?;
@@ -75,7 +76,7 @@ pub async fn rebuild(
     let cancel = work.cancel.clone();
     background(move || {
         let ffmpeg = executable().context("未在 PATH 中找到 FFmpeg")?;
-        shared.rebuild_with_ffmpeg(&paths, &record, &ffmpeg, &cancel)
+        shared.rebuild_with_ffmpeg(&paths, &record, &ffmpeg, &cancel, permanent)
     })
     .await
 }
@@ -87,6 +88,7 @@ impl Shared {
         record: &VisualRecord,
         ffmpeg: &Path,
         cancel: &AtomicBool,
+        permanent: bool,
     ) -> Result<()> {
         ensure!(
             record.online && !record.target.file.folder,
@@ -95,6 +97,11 @@ impl Shared {
         ensure!(!cancel.load(Ordering::Acquire), "已取消缩略图补建");
         let epoch = self.epoch.load(Ordering::Acquire);
         let key = file_key(record, Kind::Thumbnail, THUMBNAIL_SIZE)?;
+        let _guard = self.image_lock(key);
+        ensure!(
+            permanent || self.saved(paths, key)?.is_none(),
+            "此图已长期保留，请明确选择长期库进行补建"
+        );
         let path = verify(&record.target, false)?;
         let before = inspect(&path)?;
         ensure!(
@@ -120,6 +127,15 @@ impl Shared {
                 && before.modified == after.modified,
             "文件在补建期间发生变化，请刷新后重试"
         );
+        if permanent {
+            ensure!(
+                self.keep(paths, record, &bytes, || !cancel.load(Ordering::Acquire)
+                    && self.epoch.load(Ordering::Acquire) == epoch)?
+                    == super::batch::Outcome::Saved,
+                "长期图库容量不足或补建已取消"
+            );
+            return Ok(());
+        }
         self.cached(paths, |cache| {
             ensure!(
                 !cancel.load(Ordering::Acquire) && self.epoch.load(Ordering::Acquire) == epoch,
@@ -129,7 +145,7 @@ impl Shared {
                 cache.fits_without_eviction(key, bytes.len()),
                 "图片缓存空间不足，请调整缓存额度后重试"
             );
-            cache.put(key, &bytes)?;
+            cache.put_thumbnail(key, &bytes, record.target.file.thumbnail_proof())?;
             Ok(())
         })
     }
@@ -340,7 +356,13 @@ mod tests {
                 .unwrap();
             assert!(
                 shared
-                    .rebuild_with_ffmpeg(&paths, &record, &executable, &AtomicBool::new(true))
+                    .rebuild_with_ffmpeg(
+                        &paths,
+                        &record,
+                        &executable,
+                        &AtomicBool::new(true),
+                        false
+                    )
                     .is_err()
             );
             assert_eq!(
@@ -350,8 +372,13 @@ mod tests {
                     .unwrap(),
                 original
             );
-            let result =
-                shared.rebuild_with_ffmpeg(&paths, &record, &executable, &AtomicBool::new(false));
+            let result = shared.rebuild_with_ffmpeg(
+                &paths,
+                &record,
+                &executable,
+                &AtomicBool::new(false),
+                false,
+            );
             if success {
                 result.unwrap();
             } else {
@@ -372,7 +399,13 @@ mod tests {
                     })
                     .unwrap();
                 let error = shared
-                    .rebuild_with_ffmpeg(&paths, &record, &executable, &AtomicBool::new(false))
+                    .rebuild_with_ffmpeg(
+                        &paths,
+                        &record,
+                        &executable,
+                        &AtomicBool::new(false),
+                        false,
+                    )
                     .unwrap_err();
                 assert!(error.to_string().contains("额度"));
                 assert_eq!(

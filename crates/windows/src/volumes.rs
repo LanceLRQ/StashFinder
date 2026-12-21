@@ -18,6 +18,20 @@ pub fn available_disk_space(path: &std::path::Path) -> Result<u64> {
     Ok(free)
 }
 
+pub fn total_disk_space(path: &std::path::Path) -> Result<u64> {
+    let mut total = 0;
+    // SAFETY: The directory name and output live through the call.
+    unsafe {
+        GetDiskFreeSpaceExW(
+            &HSTRING::from(path.as_os_str()),
+            None,
+            Some(&mut total),
+            None,
+        )
+    }?;
+    Ok(total)
+}
+
 pub fn require_fixed_storage(path: &std::path::Path) -> Result<()> {
     const DRIVE_FIXED: u32 = 3;
     let mut root = vec![0u16; 32768];

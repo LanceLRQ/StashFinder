@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 
 pub(super) const REBUILD_THUMBNAIL: usize = 320;
+pub(super) const KEEP_THUMBNAIL: usize = 321;
 type Key = (TabId, u64, usize);
 type EntryIconKey = (String, Vec<u8>, Option<String>, Option<String>);
 type PreviewIdentity = (
@@ -43,6 +44,7 @@ pub(super) struct Images {
     preview_identity: RefCell<Option<PreviewIdentity>>,
     preview_request: RefCell<Option<String>>,
     sequence: Cell<u64>,
+    idle_check: Cell<Option<std::time::Instant>>,
     pub(super) batch_line: RefCell<String>,
 }
 impl Drop for Images {
@@ -168,9 +170,10 @@ pub(super) fn batch_status(job: &batch::BatchStatus) -> String {
         BatchState::Failed => "失败",
     };
     format!(
-        "{} · {state} · {} / {}",
+        "{}{} · {state} · {} / {}",
         job.label,
-        job.saved + job.skipped + job.unsupported + job.failed,
+        if job.permanent { " · 长期库" } else { "" },
+        job.saved + job.promoted + job.skipped + job.unsupported + job.failed,
         job.total
             .map(|n| n.to_string())
             .unwrap_or_else(|| "正在计数".into())
@@ -291,6 +294,24 @@ impl Desktop {
     }
     pub(super) fn images_tick(&self) {
         let status = batch::status(&self.visuals);
+        if status.as_ref().is_none_or(|job| job.state.finished())
+            && self
+                .images
+                .idle_check
+                .get()
+                .is_none_or(|t| t.elapsed().as_secs() >= 60)
+        {
+            self.images.idle_check.set(Some(std::time::Instant::now()));
+            let visuals = self.visuals.clone();
+            self.spawn(
+                async move { visuals::library::compact_idle(&visuals).await },
+                |app, result| {
+                    if let Err(e) = result {
+                        app.status(&format!("长期库整理未完成，{e}"))
+                    }
+                },
+            );
+        }
         let next = status
             .as_ref()
             .filter(|job| !job.state.finished())
@@ -723,6 +744,24 @@ impl Desktop {
         );
     }
 
+    pub(super) fn keep_thumbnail(&self) {
+        let Some(record) = self
+            .single()
+            .and_then(|i| self.record(i))
+            .filter(|r| r.row.kind != "folder")
+        else {
+            return;
+        };
+        let visuals = self.visuals.clone();
+        let paths = self.paths();
+        self.spawn(
+            async move { visuals::library::promote(&visuals, paths, record.reference).await },
+            |app, res| match res {
+                Ok(()) => app.status("已长期保留此缩略图"),
+                Err(e) => info(app.hwnd, "无法长期保留", &e),
+            },
+        );
+    }
     pub(super) fn rebuild_thumbnail(&self) {
         let Some(record) = self
             .single()
@@ -733,10 +772,29 @@ impl Desktop {
         };
         let visuals = self.visuals.clone();
         let paths = self.paths();
+        let permanent = if paths.library_settings().is_ok_and(|s| s.enabled) {
+            let Some(mut form) = self.ask(
+                "补建缩略图 · 将替换所选区的同版本图",
+                &[Field::Choice(
+                    "保存到",
+                    vec!["临时浏览缓存".into(), "长期离线缩略图库".into()],
+                    0,
+                )],
+            ) else {
+                return;
+            };
+            form.choice() == 1
+        } else {
+            false
+        };
         let request = self.image_id("ffmpeg");
         self.status("正在用 FFmpeg 补建缩略图…");
-        self.spawn(async move { visuals::ffmpeg::rebuild(&visuals, paths, request, record.reference).await }, |app, result| {
-            match result {
+        self.spawn(
+            async move {
+                visuals::ffmpeg::rebuild(&visuals, paths, request, record.reference, permanent)
+                    .await
+            },
+            |app, result| match result {
                 Ok(()) => {
                     app.images.preview_key.set(None);
                     app.set_images(0);
@@ -744,13 +802,13 @@ impl Desktop {
                     app.status("已补建缩略图");
                 }
                 Err(e) => info(app.hwnd, "缩略图补建失败", &e),
-            }
-        });
+            },
+        );
     }
     pub(super) fn analyze_files(
         &self,
         selected: Option<stashfinder_core::assets::Asset>,
-        folder: Option<(String, Vec<u8>, String)>,
+        folder: Option<stashfinder_core::file_operations::EntryRef>,
     ) {
         let mounted = self
             .snapshot
@@ -788,6 +846,14 @@ impl Desktop {
         if folder.is_some() {
             fields.push(Field::Check("仅当前目录", true));
         }
+        let enabled = self.paths().library_settings().is_ok_and(|s| s.enabled);
+        if enabled {
+            fields.push(Field::Choice(
+                "缩略图保存到",
+                vec!["临时浏览缓存".into(), "长期离线缩略图库".into()],
+                0,
+            ));
+        }
         let Some(mut form) = self.ask("分析文件", &fields) else {
             return;
         };
@@ -796,7 +862,9 @@ impl Desktop {
         let analyse = form.check();
         let rebuild = form.choice() == 1;
         let use_folder = folder.is_some() && form.check();
-        let scoped = folder.filter(|(id, _, _)| use_folder && id == &r.partition_id);
+        let scoped = folder.filter(|f| {
+            use_folder && f.partition_id == r.partition_id && f.filesystem_id == r.filesystem_id
+        });
         if use_folder && scoped.is_none() {
             info(self.hwnd, "分析文件", "当前目录属于另一个分区。");
             return;
@@ -805,16 +873,40 @@ impl Desktop {
             info(self.hwnd, "分析文件", "请选择一项操作。");
             return;
         }
+        let permanent = enabled && thumbnails && form.choice() == 1;
         let options = BatchOptions {
+            permanent,
             partition_id: r.partition_id.clone(),
             filesystem_id: r.filesystem_id.clone(),
             label: r.name.clone(),
-            folder: scoped.as_ref().map(|(_, folder, _)| folder.clone()),
-            generation: scoped.map(|(_, _, generation)| generation),
+            folder: scoped.as_ref().map(|f| f.entry.clone()),
+            generation: scoped.as_ref().map(|f| f.generation.clone()),
             rebuild,
             analyse,
             thumbnails,
         };
+        if !permanent {
+            self.start_analysis(options);
+            return;
+        }
+        let label = options.label.clone();
+        let paths = self.paths();
+        let visuals = self.visuals.clone();
+        self.spawn(async move{
+            let status=visuals::library::status(&visuals,paths).await?;
+            let scope=if let Some(reference)=scoped{
+                let Response::VisualRecord(row)=crate::runtime::request(Action::FileInspect(reference)).await.map_err(|e|e.to_string())? else{return Err("无法核实目录，请刷新后重选".to_owned())};
+                format!("{}（含子目录）",String::from_utf16_lossy(&row.target.file.relative))
+            }else{"整个分区".to_string()};
+            let available=library::bytes(status.settings.limit.saturating_sub(status.stats.used).max(0) as u64);
+            let free=status.free.map(library::bytes).unwrap_or_else(||"未知".into());
+            Ok(format!("{} · {scope}\r\n可用额度 {available} · 磁盘剩余 {free}\r\n大小取决于生成结果，达到上限后暂停。继续？",label))
+        },move |app,result|match result {
+            Ok(message)=>if confirm(app.hwnd,"长期保存缩略图",&message){app.start_analysis(options);},
+            Err(e)=>info(app.hwnd,"无法确认保存范围",&e)
+        });
+    }
+    fn start_analysis(&self, options: BatchOptions) {
         let paths = self.paths();
         let visuals = self.visuals.clone();
         self.spawn(

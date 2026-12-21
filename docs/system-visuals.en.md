@@ -4,7 +4,7 @@
 
 File lists display icons associated with file types in Windows. Large layouts request larger Windows icons and account for display scaling. Folders, applications, shortcuts, and similar entries request their individual icons when online, with generic type icons as a fallback. Type icons do not require access to the source file and also work for offline records.
 
-The preview pane and thumbnail list check the local image cache, then the Windows thumbnail cache. On a miss, Windows may generate a thumbnail. Online tiles show a loading indicator alongside their type icon while waiting for a thumbnail. Both views share the image requested at 512 pixels. Older small images remain readable at their original requested size when offline. Format support depends on the Windows thumbnail providers installed on the computer.
+The preview pane and thumbnail list check the offline library, the temporary browsing cache, and then the Windows thumbnail cache. On a miss, Windows may generate a thumbnail. Online tiles show a loading indicator alongside their type icon while waiting for a thumbnail. Both views share the image requested at 512 pixels. Older small images remain readable at their original requested size when offline. Format support depends on the Windows thumbnail providers installed on the computer.
 
 Offline previews read only the local image cache. Cached previews are labeled as historical; otherwise the pane shows a type icon and the offline state. Metadata still comes from the partition index, so a thumbnail failure does not interrupt browsing or searching. Multiple selections show metadata summaries without generating a batch of previews.
 
@@ -30,21 +30,32 @@ Choose **Cancel repair** or change the selection to cancel the request. FFmpeg s
 
 ## Cache settings
 
-Open **Settings → Image cache** to view cache usage, free space on the cache drive, and current activity. The default limit is **2 GB (2,000,000,000 bytes)**. Apply **Unlimited** to disable eviction based on the cache limit.
+Open **Settings → Image cache** to view cache usage, free space on the cache drive, and current activity. The temporary browsing cache defaults to **2 GB (2,000,000,000 bytes)**. Apply **Unlimited** to disable eviction based on the cache limit.
 
 Images, videos, and documents (PDF) are enabled for pre-generation by default. Disable any category or add comma-separated custom extensions such as `jxl, docx`. Changes apply to new jobs. The installed Windows thumbnail providers determine whether an added format can produce a thumbnail.
 
-- Thumbnails are stored as separate PNG files outside the SQLite indexes. System icons bypass the app's disk cache. Generic type icons are reused in memory for the current session.
+- Temporary thumbnails are stored as separate PNG files outside the SQLite indexes. System icons bypass the app's disk cache. Generic type icons are reused in memory for the current session.
 - Least recently used images are evicted when necessary. Lowering the limit immediately trims the cache. An image larger than the limit can be displayed without being stored.
 - Usage counts cached image file bytes, rather than allocated filesystem space. Atomic writes may temporarily require additional space for a temporary file.
-- Clearing requires confirmation in the application and removes only application images. The limit, partition registrations, indexes, and source files remain. Images are requested again when needed.
+- Clearing requires confirmation in the application and removes only temporary images. The limit, partition registrations, indexes, and source files remain. Images are requested again when needed.
 - Settings show actual waiting and active counts and the completed count for maintenance batches. Individual Windows thumbnail calls do not supply a reliable percentage, so the UI reports their stage instead.
 
 On Windows, images reside in `%LOCALAPPDATA%\io.github.lancelrq.stashfinder\visual-cache` and configuration in `%APPDATA%\io.github.lancelrq.stashfinder\visual-cache.json`. Windows may redirect these paths when launched through a packaged application. They are separate from the service's partition indexes. Do not delete the entire application data directory as an image-cache cleanup.
 
+## Long-term offline thumbnail library
+
+Long-term storage is off by default. It can use substantial disk space. Saved images remain visible on this computer after you disconnect the source drive.
+
+1. In **Tools → Settings → Image cache**, enable long-term storage and confirm your choice. The suggested maximum depends on the total capacity of the cache volume. Up to 256 GiB, 512 GiB and 1 TiB the suggestions are 2 GB, 4 GB and 6 GB respectively. Larger volumes default to 8 GB. You can enter another positive limit. Changing the limit allocates no image space and starts no scan.
+2. Choose **Analyze files… → Generate thumbnails** for a folder or partition and switch the destination from the temporary cache to the offline library. **Skip existing** promotes valid temporary images and removes temporary copies after verifying the saved images. For one preview, choose **Tools → Keep this thumbnail**. FFmpeg repairs also let you choose a destination.
+3. Ordinary browsing only writes to the temporary cache. Reaching the long-term limit pauses the job without evicting images. Increase the limit to resume. Turning off long-term storage keeps existing images readable.
+4. Use **Manage space…** to verify integrity, compact containers, clear one partition or clear the entire library. Stale cleanup reviews both stores. It lists only proven version changes and missing objects from complete online indexes. Results are checked again before deletion. Older images without proof, offline partitions and uncertain indexes are skipped. Explicitly clearing a partition or library also removes offline images in that scope.
+
+The portable edition keeps `data/local/thumbnail-library` next to `visual-cache`. Settings are in `thumbnail-library.json`. Catalog backups exclude thumbnails. The limit counts live image bytes. Containers grow up to 256 MiB. New writes reuse gaps and empty containers are released. Idle maintenance can compact heavily fragmented containers one at a time. Manual compaction verifies and rewrites one container at a time and may need space for one extra container. Actual usage also includes gaps, metadata and temporary writes.
+
 ## Consistency and limitations
 
-Image keys include the partition, filesystem instance, entry identity, indexed size and timestamps, and requested size, without the drive letter. A drive-letter change does not require regenerating every image. Updated index metadata produces a new key. Online identity is verified before and after extraction, and stale or canceled requests cannot replace the current preview.
+On NTFS with a continuous journal, the key includes the partition, filesystem instance, full file reference and content version. Renames, moves on the same volume and hard links can reuse an image. Content changes and index rebuilds invalidate the old key. Without a trusted journal, matching uses the path, identity and metadata. Legacy thumbnails remain readable by their original exact keys and may be lost to lookup after renaming.
 
 Images are historical snapshots and cannot prove that an offline file still exists. Cache reuse follows indexed metadata versions rather than content hashes. External changes not yet reflected in the index invalidate images only after indexing catches up.
 

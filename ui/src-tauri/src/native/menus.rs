@@ -332,6 +332,7 @@ impl Desktop {
                         ]);
                         verbs.push("rename");
                         if prepared.single_file {
+                            items.push((images::KEEP_THUMBNAIL, "长期保留此缩略图"));
                             items.push((images::REBUILD_THUMBNAIL, "使用 FFmpeg 补建缩略图"));
                         } else {
                             verbs.push("open");
@@ -574,9 +575,7 @@ impl Desktop {
                     Ok(asset) => asset,
                     Err(e) => return self.status(&e.to_string()),
                 };
-                let folder = node
-                    .reference
-                    .and_then(|r| Some((r.partition_id, node.place.parent?, r.generation)));
+                let folder = node.reference.filter(|_| node.place.parent.is_some());
                 self.analyze_files(Some(asset), folder);
             }
             _ => self.command(id, 0),
