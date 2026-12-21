@@ -261,86 +261,79 @@ fn collect_rows(
     progress("replaying");
     let started = Instant::now();
     let mut next = journal.next;
-    for round in 0..16 {
+    ensure!(!cancelled.load(Ordering::Relaxed), "索引已取消");
+    // Finish the page covering the post-scan boundary. Incremental sync owns later writes.
+    let boundary = source.journal()?.ok_or(JournalMissing)?;
+    ensure!(
+        boundary.id == journal.id && next >= boundary.first && next <= boundary.next,
+        JournalCursorInvalid
+    );
+    while next < boundary.next {
         ensure!(!cancelled.load(Ordering::Relaxed), "索引已取消");
-        let boundary = source.journal()?.ok_or(JournalMissing)?;
+        let page = source.changes(journal.id, next)?;
         ensure!(
-            boundary.id == journal.id && next >= boundary.first && next <= boundary.next,
-            JournalCursorInvalid
+            page.next > next as u64 && page.next <= i64::MAX as u64,
+            "USN 回放未前进"
         );
-        while next < boundary.next {
-            let page = source.changes(journal.id, next)?;
-            ensure!(
-                page.next > next as u64 && page.next <= i64::MAX as u64,
-                "USN 回放未前进"
-            );
-            let ids =
-                replay_targets(&page, next, |record| {
-                    Ok(records.contains_key(&record.id)
-                        || !source.excluded_directory(record.parent)?)
-                })?;
-            let mut later_deletions = None;
-            for (id, target) in ids {
-                ensure!(!cancelled.load(Ordering::Relaxed), "索引已取消");
-                if !target.inspect
-                    || (target.reason.is_none() && !records.contains_key(&id))
-                    || (id & 0x0000ffffffffffff < 16 && id != root)
-                    || excluded.contains(&id)
-                {
-                    continue;
-                }
-                match source.object(id)? {
-                    Some(current) => {
-                        if let Some(current) = visible_object(source, current)? {
-                            let mut pending = vec![current];
-                            let mut added = HashSet::new();
-                            while let Some(current) = pending.pop() {
-                                ensure!(!cancelled.load(Ordering::Relaxed), "索引已取消");
-                                if !added.insert(current.entry.id) {
-                                    continue;
-                                }
-                                for (parent, _) in &current.links {
-                                    if !records.contains_key(parent) && !added.contains(parent) {
-                                        pending
-                                            .push(source.object(*parent)?.context("父目录不可读")?);
-                                    }
-                                }
-                                deleted_directories.remove(&current.entry.id);
-                                records.insert(current.entry.id, current);
-                            }
-                            continue;
-                        }
-                    }
-                    None if target.reason.is_none() => continue,
-                    None => verify_deletion(
-                        source,
-                        journal.id,
-                        page.next as i64,
-                        id,
-                        target.reason.unwrap_or_default(),
-                        &mut later_deletions,
-                        cancelled,
-                    )?,
-                }
-                if records
-                    .remove(&id)
-                    .is_some_and(|r| r.entry.attributes & 16 != 0)
-                {
-                    deleted_directories.insert(id);
-                }
+        let ids = replay_targets(&page, next, |record| {
+            Ok(records.contains_key(&record.id) || !source.excluded_directory(record.parent)?)
+        })?;
+        let mut later_deletions = None;
+        for (id, target) in ids {
+            ensure!(!cancelled.load(Ordering::Relaxed), "索引已取消");
+            if !target.inspect
+                || (target.reason.is_none() && !records.contains_key(&id))
+                || (id & 0x0000ffffffffffff < 16 && id != root)
+                || excluded.contains(&id)
+            {
+                continue;
             }
-            next = page.next as i64;
+            match source.object(id)? {
+                Some(current) => {
+                    if let Some(current) = visible_object(source, current)? {
+                        let mut pending = vec![current];
+                        let mut added = HashSet::new();
+                        while let Some(current) = pending.pop() {
+                            ensure!(!cancelled.load(Ordering::Relaxed), "索引已取消");
+                            if !added.insert(current.entry.id) {
+                                continue;
+                            }
+                            for (parent, _) in &current.links {
+                                if !records.contains_key(parent) && !added.contains(parent) {
+                                    pending.push(source.object(*parent)?.context("父目录不可读")?);
+                                }
+                            }
+                            deleted_directories.remove(&current.entry.id);
+                            records.insert(current.entry.id, current);
+                        }
+                        continue;
+                    }
+                }
+                None if target.reason.is_none() => continue,
+                None => verify_deletion(
+                    source,
+                    journal.id,
+                    page.next as i64,
+                    id,
+                    target.reason.unwrap_or_default(),
+                    &mut later_deletions,
+                    cancelled,
+                )?,
+            }
+            if records
+                .remove(&id)
+                .is_some_and(|r| r.entry.attributes & 16 != 0)
+            {
+                deleted_directories.insert(id);
+            }
         }
-        let end = source.journal()?.ok_or(JournalMissing)?;
-        ensure!(
-            end.id == journal.id && next >= end.first && next <= end.next,
-            JournalCursorInvalid
-        );
-        if next == end.next {
-            break;
-        }
-        ensure!(round < 15, "分区持续变化，本次构建未追平，请稍后重试");
+        next = page.next as i64;
     }
+    let end = source.journal()?.ok_or(JournalMissing)?;
+    ensure!(
+        end.id == journal.id && next >= end.first && next <= end.next,
+        JournalCursorInvalid
+    );
     let replay_time = started.elapsed();
     progress("publishing");
     let started = Instant::now();

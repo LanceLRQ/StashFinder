@@ -251,7 +251,9 @@ impl Source for FastFixture {
         Ok(Some(Journal {
             id: 1,
             first: 0,
-            next: if matches!(self.failure, Some("paged_delete" | "missing" | "reused"))
+            next: if self.failure == Some("busy") {
+                self.journals.get() as i64 * 100
+            } else if matches!(self.failure, Some("paged_delete" | "missing" | "reused"))
                 && self.journals.get() > 1
             {
                 300
@@ -382,7 +384,7 @@ impl Source for FastFixture {
         }
         if matches!(
             self.failure,
-            Some("replay" | "paged_delete" | "missing" | "reused")
+            Some("replay" | "paged_delete" | "missing" | "reused" | "busy")
         ) && id == 21
         {
             return Ok(None);
@@ -394,6 +396,24 @@ impl Source for FastFixture {
         }))
     }
     fn changes(&self, id: u64, start: i64) -> anyhow::Result<UsnPage> {
+        if self.failure == Some("busy") {
+            assert_eq!(id, 1);
+            return Ok(UsnPage {
+                next: (start + 100) as u64,
+                records: if start == 200 {
+                    vec![UsnRecord {
+                        id: 21,
+                        parent: 20,
+                        usn: 250,
+                        reason: 0x200,
+                        attributes: 32,
+                        name: vec![],
+                    }]
+                } else {
+                    vec![]
+                },
+            });
+        }
         if self.failure == Some("replacement") {
             assert_eq!((id, start), (1, 100));
             return Ok(UsnPage {
@@ -1778,6 +1798,40 @@ fn resumed_sync_prunes_existing_runtime_paths_even_without_new_events() {
         !stashfinder_service::index::synchronize(&source, &mut db, &AtomicBool::new(false))
             .unwrap()
     );
+}
+
+#[test]
+fn busy_volume_publishes_the_replayed_cursor_and_syncs_later_writes() {
+    for rebuild in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Volume::create(&dir.path().join("busy.sqlite"), "{}").unwrap();
+        let mut source = FastFixture {
+            failure: None,
+            fast: Cell::new(0),
+            legacy: Cell::new(0),
+            journals: Cell::new(0),
+        };
+        let cancel = AtomicBool::new(false);
+        if rebuild {
+            build(&source, &mut db, IndexMode::Journal, &cancel, &mut |_| {}).unwrap();
+            source.journals.set(0);
+        }
+        source.failure = Some("busy");
+        let index = stashfinder_service::index::build_registered(
+            &source,
+            &mut db,
+            IndexMode::Journal,
+            &cancel,
+            &mut |_| {},
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(db.cursor(index.generation).unwrap().unwrap().next, 200);
+        assert_eq!(db.index_status().unwrap().records, 3);
+        assert!(stashfinder_service::index::synchronize(&source, &mut db, &cancel).unwrap());
+        assert!(db.cursor(index.generation).unwrap().unwrap().next >= 300);
+        assert_eq!(db.index_status().unwrap().records, 1);
+    }
 }
 
 #[test]

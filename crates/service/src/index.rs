@@ -574,111 +574,109 @@ fn build_strategy_checked(
         if let Some(journal) = journal {
             progress("replaying");
             let mut next = journal.next;
-            for round in 0..16 {
+            ensure!(!cancelled.load(Ordering::Relaxed), "索引已取消");
+            // Finish the page covering the post-scan boundary. Incremental sync owns later writes.
+            let boundary = source.journal()?.context("USN 日志已失效")?;
+            ensure!(
+                boundary.id == journal.id && next >= boundary.first && next <= boundary.next,
+                "USN 日志发生断档，需要重新建库"
+            );
+            while next < boundary.next {
                 ensure!(!cancelled.load(Ordering::Relaxed), "索引已取消");
-                let boundary = source.journal()?.context("USN 日志已失效")?;
+                let page = source
+                    .changes(journal.id, next)
+                    .with_context(|| format!("读取 USN 日志失败，起点 {next}"))?;
                 ensure!(
-                    boundary.id == journal.id && next >= boundary.first && next <= boundary.next,
-                    "USN 日志发生断档，需要重新建库"
+                    page.next > next as u64 && page.next <= i64::MAX as u64,
+                    "USN 回放未前进"
                 );
-                while next < boundary.next {
+                let ids = replay_targets(&page, next, |record| {
+                    Ok(!ignored_record(source, db, generation, record)?)
+                })?;
+                let mut objects = Vec::new();
+                let mut entries = Vec::new();
+                let mut removed = Vec::new();
+                let mut added = HashSet::new();
+                let mut later_deletions = None;
+                for (id, target) in ids {
+                    let reason = target.reason.unwrap_or_default();
+                    if !target.inspect
+                        || (target.reason.is_none()
+                            && !db.has_object(generation, &id.to_le_bytes())?)
+                    {
+                        continue;
+                    }
                     ensure!(!cancelled.load(Ordering::Relaxed), "索引已取消");
-                    let page = source
-                        .changes(journal.id, next)
-                        .with_context(|| format!("读取 USN 日志失败，起点 {next}"))?;
-                    ensure!(
-                        page.next > next as u64 && page.next <= i64::MAX as u64,
-                        "USN 回放未前进"
-                    );
-                    let ids = replay_targets(&page, next, |record| {
-                        Ok(!ignored_record(source, db, generation, record)?)
-                    })?;
-                    let mut objects = Vec::new();
-                    let mut entries = Vec::new();
-                    let mut removed = Vec::new();
-                    let mut added = HashSet::new();
-                    let mut later_deletions = None;
-                    for (id, target) in ids {
-                        let reason = target.reason.unwrap_or_default();
-                        if !target.inspect
-                            || (target.reason.is_none()
-                                && !db.has_object(generation, &id.to_le_bytes())?)
-                        {
-                            continue;
-                        }
-                        ensure!(!cancelled.load(Ordering::Relaxed), "索引已取消");
-                        if id & 0x0000ffffffffffff < 16 && id != source.root_id() {
-                            continue;
-                        }
-                        match source.object(id).with_context(|| {
-                            format!("回放文件 {id:016x} 失败，原因 {reason:08x}")
-                        })? {
-                            Some(current) => {
-                                if let Some(current) = visible_object(source, current)? {
-                                    collect_object(
-                                        source,
-                                        db,
-                                        generation,
-                                        current,
-                                        &mut objects,
-                                        &mut entries,
-                                        &mut added,
-                                    )?;
-                                } else {
-                                    removed.push(id.to_le_bytes().to_vec());
-                                }
-                            }
-                            None if target.reason.is_none() => continue,
-                            None => {
-                                verify_deletion(
+                    if id & 0x0000ffffffffffff < 16 && id != source.root_id() {
+                        continue;
+                    }
+                    match source
+                        .object(id)
+                        .with_context(|| format!("回放文件 {id:016x} 失败，原因 {reason:08x}"))?
+                    {
+                        Some(current) => {
+                            if let Some(current) = visible_object(source, current)? {
+                                collect_object(
                                     source,
-                                    journal.id,
-                                    page.next as i64,
-                                    id,
-                                    reason,
-                                    &mut later_deletions,
-                                    cancelled,
+                                    db,
+                                    generation,
+                                    current,
+                                    &mut objects,
+                                    &mut entries,
+                                    &mut added,
                                 )?;
-                                disappeared.remove(&id);
+                            } else {
                                 removed.push(id.to_le_bytes().to_vec());
                             }
                         }
+                        None if target.reason.is_none() => continue,
+                        None => {
+                            verify_deletion(
+                                source,
+                                journal.id,
+                                page.next as i64,
+                                id,
+                                reason,
+                                &mut later_deletions,
+                                cancelled,
+                            )?;
+                            disappeared.remove(&id);
+                            removed.push(id.to_le_bytes().to_vec());
+                        }
                     }
-                    next = page.next as i64;
-                    db.apply_changes(
-                        generation,
-                        Changes {
-                            objects: &objects,
-                            entries: &entries,
-                            removed: &removed,
-                            pending: &[],
-                            cursor: Some(&Cursor {
-                                journal: journal.id.to_le_bytes().to_vec(),
-                                next,
-                            }),
-                            replace_links: true,
-                        },
-                    )?;
                 }
-                let end = source.journal()?.context("USN 日志已失效")?;
-                ensure!(
-                    end.id == journal.id && next >= end.first && next <= end.next,
-                    "USN 日志发生断档"
-                );
-                if end.next == next {
-                    db.write_batch(
-                        generation,
-                        &[],
-                        &[],
-                        &[],
-                        Some(&Cursor {
+                next = page.next as i64;
+                db.apply_changes(
+                    generation,
+                    Changes {
+                        objects: &objects,
+                        entries: &entries,
+                        removed: &removed,
+                        pending: &[],
+                        cursor: Some(&Cursor {
                             journal: journal.id.to_le_bytes().to_vec(),
                             next,
                         }),
-                    )?;
-                    break;
-                }
-                ensure!(round < 15, "分区持续变化，本次构建未追平，请稍后重试");
+                        replace_links: true,
+                    },
+                )?;
+            }
+            let end = source.journal()?.context("USN 日志已失效")?;
+            ensure!(
+                end.id == journal.id && next >= end.first && next <= end.next,
+                "USN 日志发生断档"
+            );
+            if next == journal.next {
+                db.write_batch(
+                    generation,
+                    &[],
+                    &[],
+                    &[],
+                    Some(&Cursor {
+                        journal: journal.id.to_le_bytes().to_vec(),
+                        next,
+                    }),
+                )?;
             }
         }
         ensure!(
