@@ -1198,6 +1198,21 @@ impl Desktop {
         invalidate(self.path);
     }
 
+    pub(super) fn scope_path_label(&self, path: &str) -> String {
+        let theme = self.theme.borrow();
+        let frame = self.query_frame.get();
+        let width = (frame.right - frame.left).min(scale_px(320, theme.dpi));
+        // SAFETY: This temporary DC is used only to measure the menu text.
+        let dc = unsafe { CreateCompatibleDC(None) };
+        if dc.is_invalid() {
+            return compact_scope_path(path, |s| s.chars().count() <= 24);
+        }
+        let label = compact_scope_path(path, |s| measure_text(dc, theme.regular, s) <= width);
+        // SAFETY: measure_text restored the original font before returning.
+        let _ = unsafe { DeleteDC(dc) };
+        label
+    }
+
     fn measure_crumb_widths(&self, segments: &[CrumbSegment]) -> Vec<i32> {
         let theme = self.theme.borrow();
         let dpi = theme.dpi as i32;
@@ -1230,6 +1245,42 @@ impl Desktop {
         }
         widths
     }
+}
+
+fn compact_scope_path(path: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(path) {
+        return path.to_owned();
+    }
+    let mut short = path.to_owned();
+    if let Some((root, rest)) = path.split_once('\\')
+        && let Some((parents, folder)) = rest.rsplit_once('\\')
+    {
+        short = format!(r"{root}\…\{folder}");
+        if fits(&short) {
+            for (i, _) in parents.rmatch_indices('\\') {
+                let candidate = format!(r"{root}\…\{}", &rest[i + 1..]);
+                if !fits(&candidate) {
+                    break;
+                }
+                short = candidate;
+            }
+            return short;
+        }
+    }
+
+    // Even the last folder is too wide. Keep both ends at Unicode character boundaries.
+    let chars: Vec<_> = short.chars().collect();
+    let mut label = "…".to_owned();
+    for keep in 1..chars.len() {
+        let mut candidate = String::from_iter(&chars[..keep.div_ceil(2)]);
+        candidate.push('…');
+        candidate.extend(&chars[chars.len() - keep / 2..]);
+        if !fits(&candidate) {
+            break;
+        }
+        label = candidate;
+    }
+    label
 }
 
 fn compute_crumb_layout(rect: RECT, dpi: i32, labels: &[String], widths: &[i32]) -> CrumbLayout {
@@ -1989,6 +2040,23 @@ fn paint_flat_button(app: &Desktop, hwnd: HWND, data: &ButtonData, dc: HDC, rect
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_path_fits_the_menu_and_keeps_the_directory_tail() {
+        let fits = |s: &str| s.chars().count() <= 26;
+        let short = r"D:\docker\镜像\disk";
+        assert_eq!(compact_scope_path(short, fits), short);
+        let deep = format!(r"D:\{}DockerDesktopWSL\disk", "项目资料\\".repeat(80));
+        assert_eq!(
+            compact_scope_path(&deep, fits),
+            r"D:\…\DockerDesktopWSL\disk"
+        );
+        let long_name = format!(r"D:\项目\归档{}2026", "备份".repeat(100));
+        let label = compact_scope_path(&long_name, fits);
+        assert!(fits(&label));
+        assert!(label.starts_with(r"D:\…\归档"));
+        assert!(label.ends_with("2026"));
+    }
 
     #[test]
     fn tab_layout_pins_overview_and_scrolls_on_overflow() {

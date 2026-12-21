@@ -407,7 +407,7 @@ impl Desktop {
                     && let Some(path) = &search.origin_path
                 {
                     label.push('\t');
-                    label.push_str(path);
+                    label.push_str(&self.scope_path_label(path));
                 }
                 *label = label.replace('&', "&&");
             }
