@@ -53,11 +53,11 @@ fn synthetic_range(start: usize, count: usize) -> Source {
             indexed_at: Some(1),
             needs_validation: false,
             startup_cache_loaded: false,
-            directories: vec!["项目\\aaa\\level-1\\level-2\\深目录".into()],
-            folded_directories: vec!["项目\\aaa\\level-1\\level-2\\深目录".into()],
-            directory_entries: vec![vec![0]],
-            entries,
-            directory_ids: std::collections::HashMap::from([(vec![0], 0)]),
+            directories: Arc::new(vec!["项目\\aaa\\level-1\\level-2\\深目录".into()]),
+            folded_directories: Arc::new(vec!["项目\\aaa\\level-1\\level-2\\深目录".into()]),
+            directory_entries: Arc::new(vec![vec![0]]),
+            entries: super::EntryPages::new(entries),
+            directory_ids: Arc::new(std::collections::HashMap::from([(vec![0], 0)])),
             links: std::collections::HashSet::new(),
         }),
     }
@@ -137,10 +137,7 @@ impl ResultSet {
                     })
                     .transpose()?;
                 let entries = &source.index.entries;
-                let chunk = entries.len().div_ceil(workers);
-                let start = (worker * chunk).min(entries.len());
-                let entries = &entries[start..(start + chunk).min(entries.len())];
-                for (i, entry) in entries.iter().enumerate() {
+                for (i, entry) in entries.scan(worker, workers) {
                     ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
                     if let Some(scope) = scope {
                         if !scope.recursive
@@ -183,7 +180,7 @@ impl ResultSet {
                         }
                         rows.push(Row {
                             source: s.try_into()?,
-                            entry: (start + i).try_into()?,
+                            entry: i.try_into()?,
                             group: 0,
                         });
                     }

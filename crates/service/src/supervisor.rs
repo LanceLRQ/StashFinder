@@ -1206,7 +1206,26 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
                         states.entry(task.partition_id.clone()).or_default().phase =
                             "syncing".into();
                     }
-                    index::synchronize(source.as_ref(), &mut db, &cancel).map(|_| None)
+                    let cached = shared
+                        .caches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&task.partition_id)
+                        .cloned();
+                    if cached.is_some() {
+                        db.track_file_changes();
+                    }
+                    match index::synchronize(source.as_ref(), &mut db, &cancel) {
+                        Ok(false) if cached.is_some() => {
+                            shared.install_index(&task.partition_id, db.index_status()?, None);
+                            return Ok(());
+                        }
+                        Ok(_) => match cached {
+                            Some(index) => index.refresh_files(&db),
+                            None => Ok(None),
+                        },
+                        Err(error) => Err(error),
+                    }
                 } else {
                     let source = factory(&asset)?;
                     let mode = if task.automatic && task.kind == "rebuild" {

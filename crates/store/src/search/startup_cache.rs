@@ -35,7 +35,7 @@ struct ContentsRef<'a> {
     folded_directories: &'a [String],
     directory_entries: Vec<&'a serde_bytes::Bytes>,
     links: Vec<&'a serde_bytes::Bytes>,
-    entries: &'a [CachedEntry],
+    entries: Vec<&'a CachedEntry>,
 }
 
 #[derive(Deserialize)]
@@ -134,12 +134,12 @@ impl SearchIndex {
             indexed_at: version.completed,
             needs_validation: version.needs_validation,
             startup_cache_loaded: true,
-            directories: contents.directories,
-            folded_directories: contents.folded_directories,
-            directory_entries,
-            directory_ids,
+            directories: contents.directories.into(),
+            folded_directories: contents.folded_directories.into(),
+            directory_entries: directory_entries.into(),
+            directory_ids: std::sync::Arc::new(directory_ids),
             links,
-            entries: contents.entries,
+            entries: super::EntryPages::new(contents.entries),
         }))
     }
 
@@ -173,7 +173,7 @@ impl SearchIndex {
                 .iter()
                 .map(|id| serde_bytes::Bytes::new(id))
                 .collect(),
-            entries: &self.entries,
+            entries: self.entries.iter().collect(),
         };
         let mut temporary =
             tempfile::NamedTempFile::new_in(destination.parent().context("搜索缓存无父目录")?)?;

@@ -24,6 +24,102 @@ fn entry(id: u8, object: u8, parent: Option<u8>, name: &str) -> Entry {
 }
 
 #[test]
+fn file_updates_match_a_full_reload_and_preserve_old_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("volume.sqlite");
+    let mut db = Volume::create(&file, "{}").unwrap();
+    let g = db.begin_generation().unwrap();
+    let cursor = |next| Cursor {
+        journal: vec![1],
+        next,
+    };
+    db.write_batch(
+        g,
+        &[
+            object(1, true, None),
+            object(2, true, None),
+            object(3, false, Some(1)),
+            object(4, false, Some(2)),
+        ],
+        &[
+            entry(1, 1, None, "\\"),
+            entry(2, 2, Some(1), "dir"),
+            entry(3, 3, Some(1), "old.txt"),
+            entry(4, 4, Some(1), "gone.txt"),
+        ],
+        &[],
+        Some(&cursor(1)),
+    )
+    .unwrap();
+    db.complete(g).unwrap();
+    db.publish(g).unwrap();
+    let old = SearchIndex::load(&db).unwrap().unwrap();
+    db.track_file_changes();
+    db.apply_incremental(
+        g,
+        Changes {
+            objects: &[object(3, false, Some(23)), object(5, false, Some(5))],
+            entries: &[
+                entry(6, 3, Some(2), "renamed.txt"),
+                entry(7, 3, Some(1), "link.txt"),
+                entry(5, 5, Some(2), "new.txt"),
+            ],
+            removed: &[vec![4]],
+            pending: &[],
+            cursor: Some(&cursor(2)),
+            replace_links: true,
+        },
+    )
+    .unwrap();
+    db.apply_incremental(
+        g,
+        Changes {
+            objects: &[object(3, false, Some(99))],
+            entries: &[],
+            removed: &[],
+            pending: &[],
+            cursor: Some(&cursor(3)),
+            replace_links: false,
+        },
+    )
+    .unwrap();
+    db.finish_incremental(g).unwrap();
+    let updated = old.refresh_files(&db).unwrap().unwrap();
+    let full = SearchIndex::load(&db).unwrap().unwrap();
+    let results = |idx: &SearchIndex| {
+        let matches = idx
+            .search(
+                &Query::parse(".txt", false).unwrap(),
+                &[],
+                200,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        serde_json::to_value(matches.rows).unwrap()
+    };
+    assert_eq!(updated.revision, full.revision);
+    assert_eq!(results(&updated), results(&full));
+    assert_eq!(results(&old)[0]["name"], "old.txt");
+    assert_eq!(results(&updated)[1]["size"], "99");
+    db.track_file_changes();
+    db.apply_incremental(
+        g,
+        Changes {
+            objects: &[],
+            entries: &[],
+            removed: &[vec![2]],
+            pending: &[],
+            cursor: Some(&cursor(4)),
+            replace_links: true,
+        },
+    )
+    .unwrap();
+    db.finish_incremental(g).unwrap();
+    assert!(updated.refresh_files(&db).unwrap().is_none());
+    assert!(old.refresh_files(&db).unwrap().is_none());
+}
+
+#[test]
 fn published_paths_and_hard_links_survive_restart_without_a_source_disk() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("volume.sqlite");

@@ -1,4 +1,7 @@
 use crate::volume::Volume;
+mod incremental;
+use incremental::EntryPages;
+pub(crate) use incremental::FileChanges;
 #[path = "query.rs"]
 pub mod query;
 pub(crate) mod startup_cache;
@@ -10,7 +13,10 @@ use stashfinder_core::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub struct SearchIndex {
@@ -20,11 +26,11 @@ pub struct SearchIndex {
     pub indexed_at: Option<u64>,
     pub needs_validation: bool,
     startup_cache_loaded: bool,
-    directories: Vec<String>,
-    folded_directories: Vec<String>,
-    directory_entries: Vec<Vec<u8>>,
-    entries: Vec<CachedEntry>,
-    directory_ids: HashMap<Vec<u8>, usize>,
+    directories: Arc<Vec<String>>,
+    folded_directories: Arc<Vec<String>>,
+    directory_entries: Arc<Vec<Vec<u8>>>,
+    entries: EntryPages,
+    directory_ids: Arc<HashMap<Vec<u8>, usize>>,
     links: HashSet<Vec<u8>>,
 }
 
@@ -38,7 +44,7 @@ impl std::fmt::Debug for SearchIndex {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct CachedEntry {
     parent: usize,
     row: CachedRow,
@@ -55,7 +61,7 @@ struct DirectoryNode {
     parent: Option<usize>,
     name: String,
 }
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct CachedRow {
     #[serde(with = "serde_bytes")]
     entry: Box<[u8]>,
@@ -381,16 +387,16 @@ impl SearchIndex {
         Ok(Self {
             revision,
             startup_cache_loaded: false,
-            folded_directories: directories.iter().map(|s| s.to_lowercase()).collect(),
-            directory_entries,
-            directory_ids: ids,
+            folded_directories: Arc::new(directories.iter().map(|s| s.to_lowercase()).collect()),
+            directory_entries: Arc::new(directory_entries),
+            directory_ids: Arc::new(ids),
             links,
             generation,
             partial,
             indexed_at,
             needs_validation,
-            directories,
-            entries,
+            directories: Arc::new(directories),
+            entries: EntryPages::new(entries),
         })
     }
 
@@ -403,7 +409,7 @@ impl SearchIndex {
     ) -> Result<Matches> {
         ensure!(limit > 0 && limit <= 200, "搜索返回数量无效");
         let mut rows = Vec::new();
-        for entry in &self.entries {
+        for entry in self.entries.iter() {
             ensure!(!cancelled.load(Ordering::Relaxed), "搜索已取消");
             let parent = &self.directories[entry.parent];
             if query.matches_record(

@@ -5,6 +5,7 @@ use std::{path::Path, time::Duration};
 
 pub struct Volume {
     pub(crate) db: Connection,
+    pub(crate) file_changes: Option<crate::search::FileChanges>,
 }
 
 #[derive(Clone)]
@@ -123,7 +124,10 @@ impl Volume {
             PRAGMA user_version=1;")?;
         tx.execute("INSERT INTO manifest VALUES(1,?1)", [manifest])?;
         tx.commit()?;
-        let mut volume = Self { db };
+        let mut volume = Self {
+            db,
+            file_changes: None,
+        };
         volume.migrate()?;
         Ok(volume)
     }
@@ -143,7 +147,10 @@ impl Volume {
             );
         }
         configure(&db)?;
-        let mut volume = Self { db };
+        let mut volume = Self {
+            db,
+            file_changes: None,
+        };
         if version < 7 {
             volume.migrate()?;
         }
@@ -335,6 +342,12 @@ impl Volume {
             params![generation, incremental], |r| r.get(0),
         )?;
         ensure!(writable, "索引代次不存在或已经发布");
+        let mut tracked = self.file_changes.take();
+        if let Some(change) = &mut tracked
+            && (!incremental || !change.record(&tx, generation, objects, entries, removed)?)
+        {
+            tracked = None;
+        }
         tx.execute(
             "UPDATE generations SET complete=0,revision=revision+1 WHERE id=?1",
             [generation],
@@ -463,6 +476,7 @@ impl Volume {
             )?;
         }
         tx.commit()?;
+        self.file_changes = tracked;
         Ok(())
     }
 
