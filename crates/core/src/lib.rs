@@ -9,7 +9,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
 pub const PAGE_BUDGET: usize = 16 * 1024;
 // One scan result can contain three UTF-16 path IDs encoded as JSON byte arrays.
 // Keep ordinary pages small, but allow a single long record and its directory context.

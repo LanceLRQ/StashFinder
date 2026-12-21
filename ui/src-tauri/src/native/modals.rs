@@ -101,6 +101,7 @@ const F_DESC: usize = 219;
 const F_OFFLINE: usize = 220;
 const F_CATEGORIES: usize = 221;
 const F_DATES: usize = 222;
+const F_EXPRESSION: usize = 223;
 
 // Control IDs for Reference & Bookmark dialogs.
 const REF_LIST: usize = 300;
@@ -113,7 +114,7 @@ const BM_REMOVE: usize = 313;
 pub(super) const SETTINGS_PAGES: [&str; 7] = [
     "常用",
     "文件分类",
-    "筛选预设",
+    "筛选器",
     "快捷键",
     "索引与同步",
     "图片缓存",
@@ -987,7 +988,7 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
             hwnd,
             S_PRE_LIST,
             WC_LISTVIEWW,
-            "筛选预设",
+            "筛选器",
             WS_TABSTOP.0 | WS_BORDER.0 | LVS_REPORT | LVS_SINGLESEL,
             font,
             rx,
@@ -1466,12 +1467,20 @@ fn refresh_preset_list(hwnd: HWND, dlg: &SettingsDialog<'_>) {
     send(list, LVM_DELETEALLITEMS, 0, 0);
     for (i, preset) in dlg.draft_prefs.filter_presets.iter().enumerate() {
         let summary = summarize_rule(&preset.rule);
-        lv_add_row(list, i, &[&preset.name, &summary]);
+        let name = if preset.keyword.is_empty() {
+            preset.name.clone()
+        } else {
+            format!("{}  ({}:)", preset.name, preset.keyword)
+        };
+        lv_add_row(list, i, &[&name, &summary]);
     }
 }
 
 fn summarize_rule(rule: &FileFilter) -> String {
     let mut parts = vec![];
+    if !rule.expression.is_empty() {
+        parts.push(rule.expression.clone());
+    }
     if let Some(kind) = &rule.kind {
         parts.push(
             if kind == "folder" {
@@ -1556,33 +1565,63 @@ fn edit_category_in_draft(hwnd: HWND, dlg: &mut SettingsDialog<'_>, index: Optio
     refresh_general_filter_choices(hwnd, dlg);
 }
 
+pub(super) fn preset_identity(
+    hwnd: HWND,
+    prefs: &Preferences,
+    old: Option<&FilterPreset>,
+) -> Option<(String, String)> {
+    let mut name = old.map(|p| p.name.clone()).unwrap_or_default();
+    let mut keyword = old.map(|p| p.keyword.clone()).unwrap_or_default();
+    loop {
+        let mut fields = form(
+            hwnd,
+            if old.is_some() {
+                "编辑筛选器"
+            } else {
+                "添加筛选器"
+            },
+            &[
+                Field::Edit("名称", name),
+                Field::Edit("宏（可选）", keyword),
+            ],
+        )
+        .ok()??;
+        name = fields.text().trim().to_owned();
+        keyword = fields
+            .text()
+            .trim()
+            .trim_end_matches(':')
+            .to_ascii_lowercase();
+        if name.is_empty()
+            || prefs.filter_presets.iter().any(|p| {
+                old.is_none_or(|o| o.id != p.id) && p.name.to_lowercase() == name.to_lowercase()
+            })
+        {
+            info(hwnd, "名称无效", "请输入不与其他个人筛选器重复的名称。");
+        } else if let Err(e) = crate::preferences::check_keyword(
+            &keyword,
+            &prefs.filter_presets,
+            old.map(|p| p.id.as_str()),
+        ) {
+            info(hwnd, "宏名称无效", &e.to_string());
+        } else {
+            return Some((name, keyword));
+        }
+    }
+}
+
 fn edit_preset_in_draft(hwnd: HWND, dlg: &mut SettingsDialog<'_>, index: Option<usize>) {
     let old = index.and_then(|i| dlg.draft_prefs.filter_presets.get(i));
-    let Ok(Some(mut name_form)) = form(
-        hwnd,
-        if old.is_some() {
-            "重命名筛选预设"
-        } else {
-            "新建筛选预设"
-        },
-        &[Field::Edit(
-            "预设名称",
-            old.map(|p| p.name.clone()).unwrap_or_default(),
-        )],
-    ) else {
+    let Some((name, keyword)) = preset_identity(hwnd, &dlg.draft_prefs, old) else {
         return;
     };
-    let name = name_form.text().trim().to_owned();
-    if name.is_empty() {
-        info(hwnd, "预设名称无效", "预设名称不能为空。");
-        return;
-    }
     let empty = FileFilter::default();
     let base_rule = old.map_or(&empty, |p| &p.rule);
     let Some((rule, _)) = open_filter_modal(hwnd, &dlg.draft_prefs, base_rule, None, false) else {
         return;
     };
     let preset = FilterPreset {
+        keyword,
         id: old
             .map(|p| p.id.clone())
             .unwrap_or_else(|| dialogs::next_id("user:")),
@@ -1906,9 +1945,17 @@ unsafe extern "system" fn filter_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 if ptr.is_null() {
                     return 0;
                 }
-                let modal = &mut *ptr;
                 let id = w.0 & 0xffff;
                 let event = w.0 >> 16;
+                if (matches!(id, F_EXT..=F_CRE_MAX | F_EXPRESSION) && event == EN_CHANGE as usize)
+                    || (id == F_KIND && event == CBN_SELCHANGE as usize)
+                {
+                    if let Ok(cb) = GetDlgItem(Some(hwnd), F_PRESET as i32) {
+                        send(cb, CB_SETCURSEL, 0, 0);
+                    }
+                    return 1;
+                }
+                let modal = &mut *ptr;
                 if id == F_PRESET && event == CBN_SELCHANGE as usize {
                     if let Ok(cb) = GetDlgItem(Some(hwnd), F_PRESET as i32) {
                         let sel = send(cb, CB_GETCURSEL, 0, 0);
@@ -1917,6 +1964,7 @@ unsafe extern "system" fn filter_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                             .and_then(|i| modal.presets.get(i))
                         {
                             fill_filter_rule_controls(hwnd, rule);
+                            send(cb, CB_SETCURSEL, sel as usize, 0);
                         }
                     }
                     return 1;
@@ -1961,6 +2009,7 @@ unsafe extern "system" fn filter_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                             let mut rule = dialogs::combine_categories(
                                 values.categories().into_iter().map(|i| &categories[i].2),
                             );
+                            rule.expression = current.expression;
                             rule.size = current.size;
                             rule.created = current.created;
                             rule.modified = current.modified;
@@ -2008,7 +2057,7 @@ unsafe extern "system" fn filter_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     F_CLEAR => {
                         fill_filter_rule_controls(hwnd, &FileFilter::default());
                         if let Ok(cb) = GetDlgItem(Some(hwnd), F_PRESET as i32) {
-                            send(cb, CB_SETCURSEL, 0, 0);
+                            send(cb, CB_SETCURSEL, 1, 0);
                         }
                         if let Ok(cb) = GetDlgItem(Some(hwnd), F_DUP as i32) {
                             send(cb, CB_SETCURSEL, 0, 0);
@@ -2023,22 +2072,16 @@ unsafe extern "system" fn filter_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     F_SAVE_PRESET => {
                         match parse_filter_rule_controls(hwnd) {
                             Ok(rule) => {
-                                if let Ok(Some(mut val)) = form(
-                                    hwnd,
-                                    "另存为筛选预设",
-                                    &[Field::Edit("预设名称", "".into())],
-                                ) {
-                                    let name = val.text().trim().to_owned();
-                                    if name.is_empty() {
-                                        info(hwnd, "预设名称无效", "预设名称不能为空。");
-                                    } else {
-                                        modal.saved_preset = Some(FilterPreset {
-                                            id: dialogs::next_id("user:"),
-                                            name,
-                                            rule,
-                                        });
-                                        info(hwnd, "筛选预设", "已暂存预设，点击「应用」后生效。");
-                                    }
+                                if let Some((name, keyword)) =
+                                    preset_identity(hwnd, modal.prefs, None)
+                                {
+                                    modal.saved_preset = Some(FilterPreset {
+                                        id: dialogs::next_id("user:"),
+                                        name,
+                                        keyword,
+                                        rule,
+                                    });
+                                    info(hwnd, "筛选预设", "已暂存预设，点击「应用」后生效。");
                                 }
                             }
                             Err(e) => info(hwnd, "筛选条件无效", &format!("{e:#}")),
@@ -2079,13 +2122,13 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
     set_text(
         hwnd,
         if modal.options.is_some() {
-            "搜索筛选器"
+            "高级筛选"
         } else {
             "文件筛选条件"
         },
     );
     let has_search = modal.options.is_some();
-    let (dpi, cw, ch) = size_and_center_dialog(hwnd, 592, if has_search { 478 } else { 328 });
+    let (dpi, cw, ch) = size_and_center_dialog(hwnd, 592, if has_search { 512 } else { 362 });
     let px = |n: i32| n * dpi as i32 / 96;
     let font = create_message_font(dpi);
     modal.font = font;
@@ -2126,7 +2169,6 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
     align_combo(preset_cb, px(28));
     let mut preset_names = vec!["当前自定义条件".into()];
     preset_names.extend(modal.presets.iter().map(|(_, n, _)| n.clone()));
-    combo_fill(preset_cb, &preset_names, 0);
     if modal.allow_save_preset {
         make_ctrl(
             hwnd,
@@ -2156,7 +2198,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
     y += px(38);
 
     // Group 1: File conditions.
-    let g1_h = px(210);
+    let g1_h = px(244);
     make_ctrl(
         hwnd,
         0,
@@ -2428,12 +2470,49 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
     )?;
     send(cmax, EM_SETCUEBANNER, 1, w!("YYYY-MM-DD").as_ptr() as isize);
 
+    gy += px(34);
+    make_ctrl(
+        hwnd,
+        0,
+        w!("STATIC"),
+        "搜索表达式",
+        0,
+        font,
+        gx,
+        gy + px(4),
+        lw,
+        px(22),
+    )?;
+    let expression = make_ctrl(
+        hwnd,
+        F_EXPRESSION,
+        w!("EDIT"),
+        "",
+        WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32,
+        font,
+        gx + lw,
+        gy,
+        col2 + fw - gx,
+        px(28),
+    )?;
+    send(
+        expression,
+        EM_SETCUEBANNER,
+        1,
+        w!("例如  video: size:>1gb !sample").as_ptr() as isize,
+    );
     for id in [F_SIZE_MIN, F_SIZE_MAX] {
         // SAFETY: Both edit controls belong to this dialog.
         let h = unsafe { GetDlgItem(Some(hwnd), id as i32) }?;
         send(h, EM_SETCUEBANNER, 1, w!("字节、MB、GiB").as_ptr() as isize);
     }
     fill_filter_rule_controls(hwnd, &modal.initial_rule);
+    let selected = modal
+        .presets
+        .iter()
+        .position(|(_, _, rule)| rule == &modal.initial_rule)
+        .map_or(0, |index| index + 1);
+    combo_fill(preset_cb, &preset_names, selected);
     y += g1_h + px(12);
 
     // Group 2: Search options (only on Search tabs).
@@ -2638,7 +2717,6 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         btn_h,
     )?;
     send(hwnd, DM_SETDEFID, IDOK.0 as usize, 0);
-    let _ = modal.prefs;
     Ok(())
 }
 
@@ -2658,6 +2736,7 @@ fn fill_filter_rule_controls(hwnd: HWND, rule: &FileFilter) {
             send(cb, CB_SETCURSEL, kind, 0);
         }
         for (id, val) in [
+            (F_EXPRESSION, rule.expression.clone()),
             (F_EXT, rule.extensions.join(",")),
             (F_VEXT, rule.video_extensions.join(",")),
             (F_SIZE_MIN, rule.size.min.clone().unwrap_or_default()),
@@ -2688,6 +2767,7 @@ fn parse_filter_rule_controls(hwnd: HWND) -> Result<FileFilter> {
         .unwrap_or(0)
         .min(3);
     let rule = FileFilter {
+        expression: read_text(F_EXPRESSION).trim().to_owned(),
         extensions: dialogs::extensions(&read_text(F_EXT))?,
         video_extensions: dialogs::extensions(&read_text(F_VEXT))?,
         include_folders: kind == 3,

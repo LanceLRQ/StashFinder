@@ -35,11 +35,13 @@ PCRE2 uses UTF/UCP with per-match limits of 100,000 match steps, depth 128, and 
 
 ## Types and scope
 
-In the native workspace, open Filters → Select categories to combine types such as videos and pictures. Selected types combine with OR, then AND with other conditions. Settings → File categories can add, edit and remove extension categories. Leading dots and case are normalized; names must be unique, and extensions cannot contain paths or wildcards. Categories are stored in the current user's configuration without changing system associations.
+Use the Search menu or the filter bar beside the search box to select folders, videos, pictures, audio, documents, archives, programs or a personal filter. The active tab keeps its search text. Double-click the filter name in the status bar or select All to clear it. Toggle the drop-down under View → Filter bar. Settings → General sets the default for new tabs. Browse filters affect the right-hand list and carry over to searches started in that directory.
 
-Filters support files or folders, extensions, size, creation date and modification date. Enter sizes in bytes or use units such as `500 MB` and `1.5 GiB`. Common dates fills in today or the last 7, 30 or 90 days. Save as preset takes effect when you click Apply. Canceling or closing the dialog discards drafts. Edit saved presets under Search → Manage filter presets.
+Type `video:`, `pic:`, `audio:`, `doc:`, `zip:`, `exe:` or `folder:` in the search box. For example, `<audio:|video:> concert` finds audio or video. Video filters use available track analysis. Ambiguous extensions such as `.ts` and `.mts` require a confirmed video track. Use `ext:ts` to find all TS files.
 
-Search → Apply filter preset affects only the active tab by default. Select the option to make it the default for new search and browse tabs. Browse filters affect the right-hand list and leave the directory tree available.
+Advanced filters → Select categories matches any selected category. The other conditions must all match, including the search expression, file or folder kind, extensions, size, creation date and modification date. Enter sizes in bytes or use units such as `500 MB` or `1.5 GiB`. Common dates includes today and the last 7, 30 or 90 days. Search → Edit file categories changes extensions without modifying system associations.
+
+Use Search → Add to filters to save a personal filter. Try `ext:mkv;mp4 !name:sample`, name it “Movies”, set its macro to `movie`, and then search for `movie: concert`. An optional macro must have 2 to 32 letters, Chinese characters, digits or underscores and must be unique among commands and macros. Saved expressions support built-in type macros with default extensions. They cannot nest personal macros or group duplicates. Presets saved from Advanced filters take effect when you click Apply. Cancel discards drafts. Edit or remove them under Search → Manage filters.
 
 In the active search tab, Ctrl+I toggles case sensitivity, Ctrl+B whole-word matching, Ctrl+U path matching, and Ctrl+R regular expressions. Whole-word matching and regular expressions share one match mode.
 

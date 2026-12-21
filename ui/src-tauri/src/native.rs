@@ -63,6 +63,11 @@ const BACK: usize = 213;
 const FORWARD: usize = 214;
 const UP: usize = 215;
 const FILTER: usize = 216;
+const FILTER_BAR: usize = 690;
+const FILTER_ADD: usize = 691;
+const FILTER_TYPES: usize = 692;
+const FILTER_FIRST: usize = 700;
+const FILTER_LAST: usize = 797;
 const FOCUS_SEARCH: usize = 217;
 const SHOW: usize = 218;
 const SUBMIT: usize = 219;
@@ -113,6 +118,7 @@ struct Desktop {
     submit: HWND,
     scope: HWND,
     filter: HWND,
+    quick_filter: HWND,
     path: HWND,
     back: HWND,
     forward: HWND,
@@ -467,6 +473,7 @@ impl Desktop {
                         (TREE, "目录树"),
                         (BREADCRUMBS, "地址栏"),
                         (PREVIEW, "预览窗格\tAlt+P"),
+                        (FILTER_BAR, "筛选栏"),
                         (STATUS, "状态栏"),
                         (PIN, "窗口置顶"),
                         (RESET_PANES, "恢复默认分栏和列布局"),
@@ -481,7 +488,7 @@ impl Desktop {
                     "搜索(&S)",
                     &[
                         (FOCUS_SEARCH, "聚焦搜索框\tCtrl+F"),
-                        (FILTER, "筛选器…"),
+                        (FILTER, "高级筛选…"),
                         (0, ""),
                         (files::MATCH_CASE, "区分大小写\tCtrl+I"),
                         (files::MATCH_WORD, "完整单词\tCtrl+B"),
@@ -492,8 +499,9 @@ impl Desktop {
                         (files::OFFLINE, "仅离线"),
                         (files::HISTORY, "包含历史记录"),
                         (0, ""),
-                        (files::QUICK_FILTER, "应用筛选预设…"),
-                        (files::PRESETS, "管理筛选预设…"),
+                        (FILTER_ADD, "添加到筛选器…"),
+                        (FILTER_TYPES, "编辑文件分类…"),
+                        (files::PRESETS, "管理筛选器…"),
                     ],
                 ),
                 (
@@ -612,7 +620,13 @@ impl Desktop {
                 false,
             )?,
             submit: flat_button(SUBMIT, "搜索", ButtonKind::Toolbar, Some(Glyphs::search))?,
-            filter: flat_button(FILTER, "筛选器", ButtonKind::Toolbar, Some(Glyphs::filter))?,
+            quick_filter: flat_button(files::QUICK_FILTER, "全部", ButtonKind::Dropdown, None)?,
+            filter: flat_button(
+                FILTER,
+                "高级筛选",
+                ButtonKind::Toolbar,
+                Some(Glyphs::filter),
+            )?,
             path: make(TAB_POPUP, chrome::BREADCRUMBS_CLASS, "当前位置", 0, false)?,
             back: flat_button(BACK, "后退", ButtonKind::IconOnly, Some(Glyphs::back))?,
             forward: flat_button(FORWARD, "前进", ButtonKind::IconOnly, Some(Glyphs::forward))?,
@@ -806,6 +820,7 @@ impl Desktop {
             self.preview,
             self.submit,
             self.filter,
+            self.quick_filter,
             self.back,
             self.forward,
             self.up,
@@ -965,7 +980,10 @@ impl Desktop {
                 return Some(1);
             }
             WM_NOTIFY => return self.notification(l),
-            WM_INITMENUPOPUP => self.update_menu(),
+            WM_INITMENUPOPUP => {
+                self.update_menu();
+                self.populate_filter_menu(HMENU(w.0 as *mut _));
+            }
             DRAIN => {
                 while let Ok(callback) = self.receiver.try_recv() {
                     callback(self);
@@ -1190,6 +1208,15 @@ impl Desktop {
             PICK_VOLUME => self.pick_volume(),
             BACK | FORWARD | UP | TAB_POPUP => self.navigate(id),
             FILTER => self.filter_dialog(),
+            FILTER_TYPES => self.open_settings_at(1),
+            FILTER_ADD => self.add_filter(),
+            FILTER_FIRST..=FILTER_LAST => self.select_filter(id - FILTER_FIRST),
+            FILTER_BAR => {
+                let mut prefs = self.preferences.borrow().clone();
+                prefs.show_filter_bar = !prefs.show_filter_bar;
+                self.save_preferences(prefs);
+                self.layout();
+            }
             FOCUS_SEARCH => {
                 let file = {
                     let tabs = self.tabs.borrow();
@@ -1319,6 +1346,13 @@ impl Desktop {
     fn notification(&self, l: LPARAM) -> Option<isize> {
         // SAFETY: WM_NOTIFY borrows the notification for this call. The source and code determine its type.
         let hdr = unsafe { &*(l.0 as *const NMHDR) };
+        if hdr.hwndFrom == self.status && hdr.code == NM_DBLCLK {
+            // SAFETY: A status bar sends NMMOUSE with the double-clicked part index.
+            if unsafe { &*(l.0 as *const NMMOUSE) }.dwItemSpec == 2 {
+                self.select_filter(0);
+            }
+            return Some(0);
+        }
         self.files_notify(hdr, l)
     }
 
@@ -1382,6 +1416,7 @@ impl Desktop {
             )
         };
         let toolbar = home || search || browse;
+        let filter_bar = (search || browse) && self.preferences.borrow().show_filter_bar;
         let dpi = self.theme.borrow().dpi as i32;
         let px = |n: i32| n * dpi / 96;
         let width = client.right;
@@ -1406,6 +1441,7 @@ impl Desktop {
             (self.submit, home || search),
             (self.scope, search),
             (self.filter, search || browse),
+            (self.quick_filter, filter_bar),
             (self.register, home),
             (self.group_assets, home),
             (self.partition_actions, home),
@@ -1429,6 +1465,17 @@ impl Desktop {
             show(group, tasks);
         }
 
+        let mut filter_left = width - pad_x;
+        if search || browse {
+            let advanced_w = px(100);
+            filter_left -= advanced_w;
+            place(self.filter, filter_left, cy, advanced_w, btn_h);
+            if filter_bar {
+                let picker_w = (width / 7).clamp(px(90), px(148));
+                filter_left -= gap + picker_w;
+                place(self.quick_filter, filter_left, cy, picker_w, btn_h);
+            }
+        }
         let mut query_frame = RECT::default();
         if home {
             let reg_w = if runtime::deferred() {
@@ -1455,15 +1502,11 @@ impl Desktop {
                 bottom: cy + btn_h,
             };
         } else if search {
-            let flt_w = px(82);
             let scope_w = px(124);
             let sub_w = px(68);
             place(self.scope, pad_x, cy, scope_w, btn_h);
             let query_left = pad_x + scope_w + gap;
-            let mut rx = width - pad_x;
-            rx -= flt_w;
-            place(self.filter, rx, cy, flt_w, btn_h);
-            rx -= gap + sub_w;
+            let rx = filter_left - gap - sub_w;
             place(self.submit, rx, cy, sub_w, btn_h);
             query_frame = RECT {
                 left: query_left,
@@ -1481,11 +1524,11 @@ impl Desktop {
                 lx += nav_w + nav_gap;
             }
             lx += px(6);
-            let flt_w = px(78);
-            let mut rx = width - pad_x - flt_w;
-            place(self.filter, rx, cy, flt_w, btn_h);
+            let mut rx = filter_left;
             let search_w = if crumbs {
-                (width / 4).clamp(px(190), px(300))
+                (width / 4)
+                    .clamp(px(144), px(300))
+                    .min(rx - lx - 2 * gap - px(120))
             } else {
                 (rx - gap - lx).max(px(160))
             };
@@ -1551,13 +1594,24 @@ impl Desktop {
             place(self.status, 0, client.bottom - status_h, width, status_h);
             if self.status_parts_width.replace(width) != width {
                 let right_w = px(240).min((width / 3).max(px(120)));
-                let parts = [width - right_w, -1];
+                let filter = text(self.quick_filter);
+                let filtered = (search || browse) && filter != "全部";
+                let filter_w = if filtered { px(140).min(width / 5) } else { 0 };
+                let parts = [
+                    width - right_w - filter_w,
+                    if filtered { width - filter_w } else { -1 },
+                    -1,
+                ];
                 send(
                     self.status,
                     SB_SETPARTS,
-                    parts.len(),
+                    if filtered { 3 } else { 2 },
                     parts.as_ptr() as isize,
                 );
+                if filtered {
+                    let label = HSTRING::from(format!(" {filter}"));
+                    send(self.status, SB_SETTEXTW, 2, label.as_ptr() as isize);
+                }
                 let left_text = self.status_left.borrow().clone();
                 if !left_text.is_empty() {
                     let label = HSTRING::from(format!(" {left_text}"));

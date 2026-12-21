@@ -3,7 +3,54 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
 use pcre2::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+};
+
+// The menu and the query parser share the same default file types.
+pub const FILE_TYPES: &[(&str, &str, &str)] = &[
+    (
+        "视频",
+        "video",
+        "mp4,mkv,avi,mov,wmv,webm,ts,m2ts,3gp,3g2,3gpp,asf,divx,flv,f4v,m4v,mpg,mpeg,mpe,m1v,m2v,mpv,mp4v,mts,m2t,ogm,ogv,vob,rm,rmvb,qt,wtv,dvr-ms,mxf,amv,bdmv,ifo,mpls,swf,y4m",
+    ),
+    (
+        "图片",
+        "pic",
+        "jpg,jpeg,png,gif,webp,bmp,tif,tiff,heic,svg,ico,cur,ani,psd,psb,tga,pcx,jpe,jfif,jif,jp2,apng,avif,heif,jxl,svgz,emf,wmf,dib,ppm,pgm,pbm,dds,exr,hdr,dng,cr2,cr3,nef,arw,orf,rw2,raf",
+    ),
+    (
+        "音频",
+        "audio",
+        "mp3,flac,wav,aac,ogg,m4a,ape,opus,oga,wma,aif,aiff,aifc,amr,au,ac3,dts,m4b,mid,midi,mka,mp2,mpc,ra,wv,weba,cda,alac,dsf,dff,tta,ofr,m3u,m3u8,pls",
+    ),
+    (
+        "文档",
+        "doc",
+        "pdf,doc,docx,xls,xlsx,ppt,pptx,txt,md,epub,rtf,csv,tsv,odt,ods,odp,docm,dot,dotx,xlsm,xlsb,pptm,pps,ppsx,one,chm,mobi,azw3,tex,log,ini,xml,html,htm,css,json,js,py,java,c,cpp,h,hpp,cs,php,sql,yaml,yml",
+    ),
+    (
+        "压缩包",
+        "zip",
+        "zip,rar,7z,tar,gz,bz2,xz,gzip,tgz,tbz,tbz2,txz,z,zst,cab,arj,ace,lzh,lz,lzma,lz4,jar,war,zipx,001",
+    ),
+    ("程序", "exe", "exe,msi,dll,bat,cmd,ps1,msp,msu,scr,com,vbs"),
+];
+
+pub fn builtin_type(keyword: &str) -> Option<(&'static str, &'static str)> {
+    let keyword = match keyword {
+        "image" | "picture" => "pic",
+        "compressed" => "zip",
+        "document" => "doc",
+        "executable" => "exe",
+        other => other,
+    };
+    FILE_TYPES
+        .iter()
+        .find(|(_, key, _)| *key == keyword)
+        .map(|(name, _, extensions)| (*name, *extensions))
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +95,8 @@ pub struct Range {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FileFilter {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub expression: String,
     pub extensions: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub video_extensions: Vec<String>,
@@ -64,6 +113,7 @@ impl FileFilter {
             "",
             false,
             &QueryOptions {
+                expression: self.expression.clone(),
                 extensions: self.extensions.clone(),
                 video_extensions: self.video_extensions.clone(),
                 include_folders: self.include_folders,
@@ -86,6 +136,10 @@ pub struct Scope {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct QueryOptions {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub expression: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub filter_macros: BTreeMap<String, FileFilter>,
     pub include_folders: bool,
     pub case_sensitive: bool,
     pub mode: MatchMode,
@@ -115,7 +169,8 @@ enum Expr {
 }
 #[derive(Debug)]
 enum Term {
-    TypeExtensions(Vec<String>, Vec<String>, bool),
+    TypeExtensions(HashSet<String>, HashSet<String>, bool),
+    Filter(Box<Query>),
     Text(Text),
     Kind(bool),
     Extension(Vec<String>),
@@ -137,6 +192,7 @@ struct Bounds {
 #[derive(Debug)]
 pub struct Query {
     expression: Expr,
+    uses_video: bool,
     filters: Vec<Term>,
     duplicate: Vec<DuplicateField>,
     names_only: bool,
@@ -175,6 +231,7 @@ impl Query {
             depth: 0,
             options: o,
             duplicate: o.duplicate.clone(),
+            uses_video: !o.video_extensions.is_empty(),
         };
         let expression = if o.mode == MatchMode::Regex {
             Expr::Term(Term::Text(Text::new(
@@ -191,10 +248,22 @@ impl Query {
             e
         };
         let mut filters = Vec::new();
+        if !o.expression.trim().is_empty() {
+            // A saved rule has its own match mode and cannot recursively expand user macros.
+            let rule = Query::parse(&o.expression, false).context("筛选表达式无效")?;
+            ensure!(
+                rule.duplicate.is_empty(),
+                "筛选表达式不支持查重，请在搜索中设置"
+            );
+            p.uses_video |= rule.uses_video;
+            filters.push(Term::Filter(Box::new(rule)));
+        }
         if !o.extensions.is_empty() || !o.video_extensions.is_empty() {
             filters.push(Term::TypeExtensions(
-                normalize_extensions(&o.extensions)?,
-                normalize_extensions(&o.video_extensions)?,
+                normalize_extensions(&o.extensions)?.into_iter().collect(),
+                normalize_extensions(&o.video_extensions)?
+                    .into_iter()
+                    .collect(),
                 o.include_folders,
             ));
         }
@@ -233,10 +302,14 @@ impl Query {
         }
         Ok(Self {
             expression,
+            uses_video: p.uses_video,
             filters,
             duplicate,
             names_only,
         })
+    }
+    pub fn uses_video(&self) -> bool {
+        self.uses_video
     }
     pub fn duplicate(&self) -> &[DuplicateField] {
         &self.duplicate
@@ -337,6 +410,7 @@ impl Expr {
 impl Term {
     fn matches(&self, r: &Record, m: &[String], n: bool) -> Result<bool> {
         Ok(match self {
+            Self::Filter(query) => return query.matches_record(r, m),
             Self::Text(t) => return t.matches(r, m, n),
             Self::Kind(folder) => (r.kind == "folder") == *folder,
             Self::TypeExtensions(raw, video, folders) => {
@@ -344,13 +418,13 @@ impl Term {
                     *folders
                 } else {
                     let ext = r.folded_name.rsplit_once('.').map_or("", |(_, ext)| ext);
-                    raw.iter().any(|x| x == ext)
+                    raw.contains(ext)
                         || (!video.is_empty()
                             && match r.analysed_video {
                                 Some(value) => value == Some(true),
                                 None => {
                                     !matches!(ext, "ts" | "mts" | "dat" | "mod" | "vdr")
-                                        && video.iter().any(|x| x == ext)
+                                        && video.contains(ext)
                                 }
                             })
                 }
@@ -567,7 +641,9 @@ fn tokens(text: &str) -> Result<Vec<Token>> {
             }
             if !quoted
                 && (c.is_whitespace() || "<>|".contains(c))
-                && !(v.ends_with(':') && "<>".contains(c))
+                && !("<>".contains(c)
+                    && v.ends_with(':')
+                    && matches!(v.to_ascii_lowercase().as_str(), "size:" | "dm:" | "dc:"))
             {
                 break;
             }
@@ -581,12 +657,26 @@ fn tokens(text: &str) -> Result<Vec<Token>> {
     }
     Ok(out)
 }
+// Use the same token boundaries as the parser. Compilation reports syntax errors.
+pub fn macro_names(text: &str) -> impl Iterator<Item = String> {
+    tokens(text)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|t| {
+            if t.literal {
+                return None;
+            }
+            t.value.strip_suffix(':').map(str::to_ascii_lowercase)
+        })
+}
+
 struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
     options: &'a QueryOptions,
     duplicate: Vec<DuplicateField>,
+    uses_video: bool,
 }
 impl Parser<'_> {
     fn at(&self, s: &str) -> bool {
@@ -711,6 +801,24 @@ impl Parser<'_> {
                 self.options.mode,
                 self.options.case_sensitive,
             )?),
+            key if arg.is_empty() => {
+                let rule = if let Some(saved) = self.options.filter_macros.get(key) {
+                    saved.compile()?
+                } else if let Some((_, extensions)) = builtin_type(key) {
+                    let mut filter = FileFilter::default();
+                    let list = extensions.split(',').map(str::to_owned).collect();
+                    if key == "video" {
+                        filter.video_extensions = list;
+                    } else {
+                        filter.extensions = list;
+                    }
+                    filter.compile()?
+                } else {
+                    bail!("不支持的搜索函数：{f}");
+                };
+                self.uses_video |= rule.uses_video;
+                Term::Filter(Box::new(rule))
+            }
             _ => bail!("不支持的搜索函数：{f}"),
         };
         Ok(Expr::Term(term))

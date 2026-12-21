@@ -210,11 +210,69 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
 
         command(201); // New search tab.
         fits_list();
+        let quick = GetDlgItem(Some(window), 277).expect("file type dropdown");
+        assert!(IsWindowVisible(quick).as_bool());
+        let search_menu = GetSubMenu(menu, 3);
+        SendMessageW(
+            window,
+            WM_INITMENUPOPUP,
+            Some(WPARAM(search_menu.0 as usize)),
+            None,
+        );
+        let mut entry = [0u16; 80];
+        let video = (0..GetMenuItemCount(Some(search_menu)))
+            .find_map(|i| {
+                let n = GetMenuStringW(search_menu, i as u32, Some(&mut entry), MF_BYPOSITION);
+                (String::from_utf16_lossy(&entry[..n as usize])
+                    .split('\t')
+                    .next()
+                    == Some("视频"))
+                .then(|| GetMenuItemID(search_menu, i))
+            })
+            .expect("video filter in Search menu");
+        let caption = |hwnd| {
+            let mut value = [0u16; 32];
+            let n = SendMessageW(
+                hwnd,
+                WM_GETTEXT,
+                Some(WPARAM(value.len())),
+                Some(LPARAM(value.as_mut_ptr() as isize)),
+            );
+            String::from_utf16_lossy(&value[..n.0 as usize])
+        };
+        SendMessageW(
+            query,
+            WM_SETTEXT,
+            None,
+            Some(LPARAM(w!("sample").as_ptr() as isize)),
+        );
+        assert_eq!(caption(query), "sample");
+        command(video as usize);
+        assert_eq!(caption(quick), "视频");
+        assert_eq!(caption(query), "sample");
+        assert_eq!(SendMessageW(status, SB_GETPARTS, None, None).0, 3);
+        let mut bounds = RECT::default();
+        GetClientRect(status, &mut bounds).unwrap();
+        let point = LPARAM(((bounds.bottom / 2) << 16 | (bounds.right - 60 * dpi / 96)) as isize);
+        SendMessageW(status, WM_LBUTTONDBLCLK, None, Some(point));
+        SendMessageW(status, WM_LBUTTONUP, None, Some(point));
+        assert_eq!(caption(quick), "全部");
+        assert_eq!(caption(query), "sample");
+        assert_eq!(SendMessageW(status, SB_GETPARTS, None, None).0, 2);
+        SendMessageW(
+            query,
+            WM_SETTEXT,
+            None,
+            Some(LPARAM(w!("").as_ptr() as isize)),
+        );
         let scope = GetDlgItem(Some(window), 222).expect("search scope");
         let submit = GetDlgItem(Some(window), 219).unwrap();
         assert!(IsWindowVisible(scope).as_bool());
         assert!(rect(scope).right < rect(query).left);
         assert!(rect(query).right < rect(submit).left);
+        assert!(rect(submit).right < rect(quick).left);
+        assert!(rect(quick).right < rect(GetDlgItem(Some(window), 216).unwrap()).left);
+        assert_eq!(rect(quick).top, rect(submit).top);
         assert_eq!(rect(scope).top, rect(submit).top);
         assert_eq!(rect(scope).bottom, rect(submit).bottom);
         let mut label = [0u16; 32];
@@ -321,11 +379,24 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         assert_eq!(count(), 3);
 
         // Phase 4: single-window Filter dialog on Search tab shows file + search controls together.
+        command(video as usize);
         PostMessageW(Some(window), WM_COMMAND, WPARAM(216), LPARAM(0)).unwrap();
         let filter_dlg = wait_for_owned_dialog(window, 200);
+        let preset = GetDlgItem(Some(filter_dlg), 200).unwrap();
+        assert_eq!(caption(preset), "视频");
+        let expression = GetDlgItem(Some(filter_dlg), 223).unwrap();
+        SendMessageW(
+            expression,
+            WM_SETTEXT,
+            None,
+            Some(LPARAM(w!("!sample").as_ptr() as isize)),
+        );
+        assert_eq!(SendMessageW(preset, CB_GETCURSEL, None, None).0, 0);
         let ext_edit = GetDlgItem(Some(filter_dlg), 204).expect("filter extensions edit");
         let match_combo = GetDlgItem(Some(filter_dlg), 213).expect("search match mode combo");
         assert!(IsWindowVisible(ext_edit).as_bool() && IsWindowVisible(match_combo).as_bool());
+        assert!(rect(expression).top > rect(GetDlgItem(Some(filter_dlg), 211).unwrap()).bottom);
+        assert!(rect(expression).bottom < rect(match_combo).top);
         let kind = rect(GetDlgItem(Some(filter_dlg), 203).unwrap());
         let ext = rect(ext_edit);
         assert_eq!((kind.top, kind.bottom), (ext.top, ext.bottom));

@@ -9,22 +9,28 @@ use stashfinder_core::{
 };
 use std::{collections::HashSet, path::Path};
 
-pub(crate) fn filter_clause(db: &Connection, rule: Option<&FileFilter>) -> Result<&'static str> {
+pub(crate) fn filter_clause(
+    db: &Connection,
+    rule: Option<&FileFilter>,
+    parent: &str,
+) -> Result<&'static str> {
     let Some(rule) = rule else {
         return Ok("");
     };
     let filter = rule.compile()?;
-    let use_video = !rule.video_extensions.is_empty()
+    let use_video = filter.uses_video()
         && db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))? >= 6;
-    let match_extension = !rule.extensions.is_empty() || !rule.video_extensions.is_empty();
+    let needs_name = !rule.extensions.is_empty()
+        || !rule.video_extensions.is_empty()
+        || !rule.expression.is_empty();
+    let parent = parent.to_owned();
+    let folded_parent = parent.to_lowercase();
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     db.create_scalar_function("sf_matches", 6, flags, move |ctx| {
         let sql_error =
             |e: anyhow::Error| rusqlite::Error::UserFunctionError(e.into_boxed_dyn_error());
-        let folded_name = if match_extension {
-            decode_name(ctx.get_raw(0).as_blob()?)
-                .map_err(sql_error)?
-                .to_lowercase()
+        let name = if needs_name {
+            decode_name(ctx.get_raw(0).as_blob()?).map_err(sql_error)?
         } else {
             String::new()
         };
@@ -37,10 +43,10 @@ pub(crate) fn filter_clause(db: &Connection, rule: Option<&FileFilter>) -> Resul
                         1 => Some(true),
                         _ => None,
                     }),
-                    name: "",
-                    folded_name: &folded_name,
-                    parent: "",
-                    folded_parent: "",
+                    name: &name,
+                    folded_name: &name.to_lowercase(),
+                    parent: &parent,
+                    folded_parent: &folded_parent,
                     kind: &kind,
                     size: ctx.get::<Option<i64>>(2)?.map(|size| size as u64),
                     created: decode_time_value(ctx.get::<Option<Vec<u8>>>(3)?.as_deref())
@@ -98,7 +104,6 @@ pub fn read_with_sync(
             bytes
         }))
     })?;
-    let filter_clause = filter_clause(&db, request.filter.as_deref())?;
     let tx = db.transaction()?;
     ensure!(
         matches!(
@@ -177,6 +182,7 @@ pub fn read_with_sync(
         .map(|a| a.name.as_str())
         .collect::<Vec<_>>()
         .join("\\");
+    let filter_clause = filter_clause(&tx, request.filter.as_deref(), &prefix)?;
     let children = format!(
         "FROM paths p JOIN objects o ON o.generation=p.generation AND o.id=p.object WHERE p.generation=?1 AND p.parent=?2 AND (?3=0 OR o.kind='folder'){filter_clause}"
     );

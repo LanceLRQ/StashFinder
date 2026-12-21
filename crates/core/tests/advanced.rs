@@ -20,6 +20,53 @@ fn matches(text: &str) -> bool {
         .unwrap()
 }
 #[test]
+fn filter_macros_combine_with_text_and_keep_their_own_expression() {
+    for (name, filter) in [
+        ("music.OPUS", "audio:"),
+        ("a.ICO", "pic:"),
+        ("test.AVIF", "image:"),
+        ("clip.flv", "video:"),
+        ("setup.msi", "exe:"),
+        ("a.tgz", "zip:"),
+        ("readme.md", "doc:"),
+    ] {
+        assert!(
+            Query::parse(filter, false)
+                .unwrap()
+                .matches(name, name, &[])
+        );
+    }
+    assert!(matches("audio:|VIDEO: 电影"));
+    assert!(matches("<audio:|video:> 电影"));
+    assert!(!matches("!video:"));
+    assert!(!matches("\"video:\""));
+    assert!(
+        !Query::parse("video:", false)
+            .unwrap()
+            .matches("code.ts", "code.ts", &[])
+    );
+    let opts: QueryOptions = serde_json::from_value(serde_json::json!({
+        "expression":"ext:mkv !name:sample",
+        "filter_macros":{"tiny":{"expression":"video:","size":{"max":"1"}}}
+    }))
+    .unwrap();
+    let q = Query::compile("tiny: BBB", false, &opts).unwrap();
+    assert!(q.matches_row(&row(), &[]).unwrap());
+    let mut other = row();
+    other.size = Some("2".into());
+    assert!(!q.matches_row(&other, &[]).unwrap());
+    assert!(
+        !Query::compile("missing", false, &opts)
+            .unwrap()
+            .matches_row(&row(), &[])
+            .unwrap()
+    );
+    let invalid: FileFilter =
+        serde_json::from_value(serde_json::json!({"expression":"dupe:"})).unwrap();
+    assert!(invalid.compile().is_err());
+}
+
+#[test]
 fn boolean_precedence_quotes_paths_and_wildcards() {
     for (q, want) in [
         ("aaa bbb", true),

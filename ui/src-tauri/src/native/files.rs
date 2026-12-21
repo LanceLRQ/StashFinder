@@ -366,8 +366,12 @@ impl Desktop {
             }
         }
         search.select_scope(location.as_ref(), &self.snapshot.borrow());
+        let filter = match &self.tabs.borrow().active().pane {
+            Page::Browse(browse) if location.is_some() => browse.filter.clone(),
+            _ => self.default_filter(),
+        };
         search.originating = location;
-        if let Some(filter) = self.default_filter() {
+        if let Some(filter) = filter {
             apply_file_filter(&mut search.request, filter);
         }
         self.open_tab(Page::Search(Box::new(search)));
@@ -500,6 +504,7 @@ impl Desktop {
             set_text(self.query, query.as_deref().unwrap_or(""));
             self.update_query_cue();
             self.show_search_scope();
+            self.sync_filter();
             self.rebuild_tree();
         }
         self.sync_browse_breadcrumbs();
@@ -1321,6 +1326,11 @@ impl Desktop {
         let Page::Search(search) = &mut tab.pane else {
             return;
         };
+        dialogs::bind_macros(
+            &self.preferences.borrow(),
+            &search.request.text,
+            &mut search.request.options,
+        );
         let mut request = search.request.clone();
         request.replaces = search.pending_id.take();
         tab.epoch += 1;
@@ -2401,6 +2411,7 @@ pub(super) fn apply_file_filter(
     filter: stashfinder_core::search::FileFilter,
 ) {
     let options = &mut request.options;
+    options.expression = filter.expression;
     options.extensions = filter.extensions;
     options.video_extensions = filter.video_extensions;
     options.include_folders = filter.include_folders;

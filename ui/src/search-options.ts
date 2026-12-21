@@ -46,6 +46,7 @@ export const defaultCategories: Category[] = [
 ];
 export type Range = { min: string | null; max: string | null };
 export type FileFilter = {
+  expression?: string;
   video_extensions?: string[];
   extensions: string[];
   include_folders: boolean;
@@ -54,7 +55,12 @@ export type FileFilter = {
   created: Range;
   modified: Range;
 };
-export type FilterPreset = { id: string; name: string; rule: FileFilter };
+export type FilterPreset = {
+  id: string;
+  name: string;
+  keyword?: string;
+  rule: FileFilter;
+};
 export type FilterSelection = {
   rule: FileFilter;
   types: string[];
@@ -97,6 +103,7 @@ export const noFilter: FilterSelection = {
   custom: "",
 };
 export const hasFileFilter = (rule: FileFilter) =>
+  !!rule.expression ||
   !!rule.video_extensions?.length ||
   rule.extensions.length > 0 ||
   rule.kind !== null ||

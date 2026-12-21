@@ -59,7 +59,16 @@ fn filters_direct_children_before_count_sort_and_paging_with_search_semantics() 
     db.complete(g).unwrap();
     db.publish_snapshot(g).unwrap();
 
-    let filter = serde_json::json!({"extensions":["jpg"],"kind":"file","size":{"min":"8","max":null},"created":{"min":"10","max":null}});
+    let mut sub = request();
+    sub.parent = Some(vec![241]);
+    sub.filter = Some(
+        serde_json::from_value(serde_json::json!({
+            "expression":"parent:file-241.txt name:file-242 pic:"
+        }))
+        .unwrap(),
+    );
+    assert_eq!(browse::read(&path, &sub).unwrap().total, 1);
+    let filter = serde_json::json!({"expression":"name:file-","extensions":["jpg"],"kind":"file","size":{"min":"8","max":null},"created":{"min":"10","max":null}});
     let mut input = serde_json::to_value(request()).unwrap();
     input["filter"] = filter.clone();
     let mut req: DirectoryRequest = serde_json::from_value(input).unwrap();

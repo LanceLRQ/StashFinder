@@ -136,7 +136,7 @@ impl Indexes {
                                     .unwrap_or_else(|e| e.into_inner())
                                     .get(partition)
                                     .is_some_and(|s| s.phase != "ready" && !index.is_live_sync(s));
-                            let video_results = if job.options.video_extensions.is_empty() {
+                            let video_results = if !job.query.uses_video() {
                                 Default::default()
                             } else {
                                 stashfinder_store::file_operations::video_results(

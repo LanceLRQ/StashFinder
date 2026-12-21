@@ -96,6 +96,7 @@ export default function SearchFilters({
   async function savePreset(replace: boolean) {
     if (!onSavePresets) return;
     const preset = {
+      ...(replace && selectedPreset),
       id: (replace && selectedPreset?.id) || `user:${crypto.randomUUID()}`,
       name: name.trim(),
       rule,

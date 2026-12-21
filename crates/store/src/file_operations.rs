@@ -149,12 +149,11 @@ pub fn directory_refs(
     filter: Option<&FileFilter>,
 ) -> Result<Vec<EntryRef>> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let predicate = crate::browse::filter_clause(&db, filter)?;
     let tx = db.transaction()?;
-    ensure!(
-        resolve_in(&tx, context, true, records_only)?.folder,
-        "粘贴或选择目标不是目录"
-    );
+    let directory = resolve_in(&tx, context, true, records_only)?;
+    ensure!(directory.folder, "粘贴或选择目标不是目录");
+    let predicate =
+        crate::browse::filter_clause(&tx, filter, &String::from_utf16_lossy(&directory.relative))?;
     let sql = if predicate.is_empty() {
         "SELECT id FROM paths WHERE generation=?1 AND parent=?2 ORDER BY id LIMIT ?3".into()
     } else {

@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use stashfinder_core::search::{FileFilter, Query, QueryOptions, normalize_extensions};
+use stashfinder_core::search::{
+    FILE_TYPES, FileFilter, Query, QueryOptions, builtin_type, normalize_extensions,
+};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -62,6 +64,8 @@ pub struct Preferences {
     #[serde(default = "default_true")]
     pub show_status_bar: bool,
     #[serde(default = "default_true")]
+    pub show_filter_bar: bool,
+    #[serde(default = "default_true")]
     pub native_context_menu: bool,
     #[serde(default)]
     pub theme: ThemeMode,
@@ -80,6 +84,7 @@ impl Default for Preferences {
             default_preview: false,
             restore_tabs: false,
             show_status_bar: true,
+            show_filter_bar: true,
             native_context_menu: true,
             theme: ThemeMode::System,
             categories: default_categories(),
@@ -123,6 +128,31 @@ pub fn read(path: &Path) -> Result<Preferences> {
         "设置版本不受支持，请使用匹配的应用版本"
     );
     normalize(&mut preferences)?;
+    // Upgrade only the complete, untouched set shipped before the expanded file types.
+    let original = [
+        ("视频", "mp4,mkv,avi,mov,wmv,webm,ts,m2ts"),
+        ("图片", "jpg,jpeg,png,gif,webp,bmp,tif,tiff,heic,svg"),
+        ("音频", "mp3,flac,wav,aac,ogg,m4a,ape"),
+        ("文档", "pdf,doc,docx,xls,xlsx,ppt,pptx,txt,md,epub"),
+        ("压缩包", "zip,rar,7z,tar,gz,bz2,xz"),
+        ("程序", "exe,msi,dll,bat,cmd,ps1"),
+    ];
+    if preferences.categories.len() == original.len()
+        && preferences
+            .categories
+            .iter()
+            .zip(original)
+            .all(|(category, (name, extensions))| {
+                category.name == name
+                    && category
+                        .extensions
+                        .iter()
+                        .map(String::as_str)
+                        .eq(extensions.split(','))
+            })
+    {
+        preferences.categories = default_categories();
+    }
     Ok(preferences)
 }
 
@@ -152,6 +182,8 @@ pub struct Category {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilterPreset {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub keyword: String,
     pub id: String,
     pub name: String,
     pub rule: FileFilter,
@@ -182,20 +214,52 @@ pub struct BookmarkScope {
     pub entry: Option<Vec<u8>>,
 }
 fn default_categories() -> Vec<Category> {
-    [
-        ("视频", "mp4,mkv,avi,mov,wmv,webm,ts,m2ts"),
-        ("图片", "jpg,jpeg,png,gif,webp,bmp,tif,tiff,heic,svg"),
-        ("音频", "mp3,flac,wav,aac,ogg,m4a,ape"),
-        ("文档", "pdf,doc,docx,xls,xlsx,ppt,pptx,txt,md,epub"),
-        ("压缩包", "zip,rar,7z,tar,gz,bz2,xz"),
-        ("程序", "exe,msi,dll,bat,cmd,ps1"),
-    ]
-    .into_iter()
-    .map(|(name, ext)| Category {
-        name: name.into(),
-        extensions: ext.split(',').map(String::from).collect(),
-    })
-    .collect()
+    FILE_TYPES
+        .iter()
+        .map(|(name, _, ext)| Category {
+            name: (*name).into(),
+            extensions: ext.split(',').map(String::from).collect(),
+        })
+        .collect()
+}
+
+pub fn check_keyword(keyword: &str, presets: &[FilterPreset], current: Option<&str>) -> Result<()> {
+    if keyword.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        (2..=32).contains(&keyword.chars().count())
+            && keyword.chars().all(|c| c.is_alphanumeric() || c == '_'),
+        "宏名称须为 2 到 32 个字母、汉字、数字或下划线，不含冒号"
+    );
+    ensure!(
+        builtin_type(keyword).is_none()
+            && !matches!(
+                keyword,
+                "file"
+                    | "folder"
+                    | "ext"
+                    | "size"
+                    | "dm"
+                    | "dc"
+                    | "dupe"
+                    | "dupesize"
+                    | "sizedupe"
+                    | "regex"
+                    | "path"
+                    | "name"
+                    | "parent"
+                    | "ancestor"
+            ),
+        "宏名称与内置搜索指令重复"
+    );
+    ensure!(
+        !presets
+            .iter()
+            .any(|p| Some(p.id.as_str()) != current && p.keyword.eq_ignore_ascii_case(keyword)),
+        "该宏已被其他筛选器使用"
+    );
+    Ok(())
 }
 fn normalize(p: &mut Preferences) -> Result<()> {
     ensure!(p.categories.len() <= 32, "文件分类最多 32 个");
@@ -218,6 +282,13 @@ fn normalize(p: &mut Preferences) -> Result<()> {
     ensure!(p.filter_presets.len() <= 64, "最多保存 64 个筛选预设");
     names.clear();
     let mut ids = std::collections::HashSet::new();
+    for preset in &mut p.filter_presets {
+        preset.keyword = preset.keyword.trim().to_ascii_lowercase();
+        preset.rule.expression = preset.rule.expression.trim().to_owned();
+    }
+    for preset in &p.filter_presets {
+        check_keyword(&preset.keyword, &p.filter_presets, Some(&preset.id))?;
+    }
     for preset in &mut p.filter_presets {
         ensure!(
             preset
@@ -302,6 +373,40 @@ fn normalize(p: &mut Preferences) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unedited_legacy_categories_receive_new_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        let mut prefs = Preferences::default();
+        for (cat, n) in prefs.categories.iter_mut().zip([8, 10, 7, 10, 7, 6]) {
+            cat.extensions.truncate(n);
+        }
+        std::fs::write(&path, serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(read(&path).unwrap().categories, default_categories());
+        prefs.categories[1].extensions.push("custom".into());
+        std::fs::write(&path, serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(read(&path).unwrap().categories, prefs.categories);
+    }
+
+    #[test]
+    fn filter_macros_are_unique_and_preserve_custom_categories() {
+        let mut raw = serde_json::to_value(Preferences::default()).unwrap();
+        raw["categories"] = serde_json::json!([{"name":"图片","extensions":["abc"]}]);
+        raw["filter_presets"] = serde_json::json!([{"id":"user:p","name":"大图","keyword":"Big","rule":{"expression":"ext:jpg size:>1mb"}}]);
+        let mut prefs: Preferences = serde_json::from_value(raw.clone()).unwrap();
+        normalize(&mut prefs).unwrap();
+        assert_eq!(prefs.categories[0].extensions, ["abc"]);
+        assert_eq!(
+            serde_json::to_value(&prefs).unwrap()["filter_presets"][0]["keyword"],
+            "big"
+        );
+        for keyword in ["PIC", "ext", "video:", "not valid", "d"] {
+            raw["filter_presets"][0]["keyword"] = serde_json::json!(keyword);
+            let mut invalid: Preferences = serde_json::from_value(raw.clone()).unwrap();
+            assert!(normalize(&mut invalid).is_err(), "{keyword}");
+        }
+    }
 
     #[test]
     fn bookmarks_round_trip_query_and_scope_and_reject_invalid_updates() {

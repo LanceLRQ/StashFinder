@@ -170,6 +170,7 @@ export default function Search({
   const [filter, setFilter] = useState<FilterSelection>(() => {
     if (!bookmark) return initialFilter;
     const {
+      expression,
       extensions,
       video_extensions,
       include_folders,
@@ -180,6 +181,7 @@ export default function Search({
     } = bookmark.options;
     return {
       rule: {
+        expression,
         extensions,
         video_extensions,
         include_folders,
@@ -353,6 +355,7 @@ export default function Search({
     options: {
       ...options,
       ...filter.rule,
+      expression: filter.rule.expression,
       video_extensions: filter.rule.video_extensions,
       scope: savedScope?.entry
         ? {

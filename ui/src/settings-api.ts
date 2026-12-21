@@ -14,6 +14,7 @@ export type Preferences = {
   default_preview?: boolean;
   restore_tabs?: boolean;
   show_status_bar?: boolean;
+  show_filter_bar?: boolean;
   native_context_menu?: boolean;
   theme?: "system" | "light" | "dark";
   categories?: Category[];

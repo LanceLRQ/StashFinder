@@ -93,15 +93,34 @@ pub(super) const SYNTAX_ROWS: &[(&str, &str)] = &[
     ("parent:projects", "只匹配该父目录的直接子项"),
     ("ancestor:projects", "匹配指定目录及其所有子目录"),
     ("folder:", "只显示文件夹"),
+    ("audio:|video:", "音频或视频，可与关键词组合"),
+    (
+        "pic: doc: exe: zip:",
+        "图片、文档、程序、压缩包分别使用对应宏",
+    ),
+    (
+        "video: size:>1gb !sample",
+        "筛选表达式可组合类型、大小和排除条件",
+    ),
     ("ext:pdf;docx size:>=1MiB", "组合筛选扩展名和文件大小"),
     ("dm:today", "筛选今天修改过的文件记录"),
     ("regex:\"(?=report).*\\.pdf$\"", "使用 PCRE2 正则表达式匹配"),
     ("dupe:name;size", "按同名且同大小查找重复候选"),
 ];
 
+fn category_rule(category: &crate::preferences::Category) -> FileFilter {
+    let mut rule = FileFilter::default();
+    if category.name == "视频" {
+        rule.video_extensions = category.extensions.clone();
+    } else {
+        rule.extensions = category.extensions.clone();
+    }
+    rule
+}
+
 pub(super) fn entries(prefs: &Preferences) -> Vec<(Option<String>, String, FileFilter)> {
     let mut values = vec![
-        (None, "无筛选".into(), FileFilter::default()),
+        (None, "全部".into(), FileFilter::default()),
         (
             Some("@folder".into()),
             "文件夹".into(),
@@ -112,21 +131,10 @@ pub(super) fn entries(prefs: &Preferences) -> Vec<(Option<String>, String, FileF
         ),
     ];
     values.extend(prefs.categories.iter().map(|cat| {
-        let rule = if cat.name == "视频" {
-            FileFilter {
-                video_extensions: cat.extensions.clone(),
-                ..Default::default()
-            }
-        } else {
-            FileFilter {
-                extensions: cat.extensions.clone(),
-                ..Default::default()
-            }
-        };
         (
             Some(format!("category:{}", cat.name)),
             cat.name.clone(),
-            rule,
+            category_rule(cat),
         )
     }));
     values.extend(prefs.filter_presets.iter().map(|p| {
@@ -138,6 +146,22 @@ pub(super) fn entries(prefs: &Preferences) -> Vec<(Option<String>, String, FileF
     }));
     values
 }
+pub(super) fn bind_macros(prefs: &Preferences, text: &str, options: &mut QueryOptions) {
+    options.filter_macros.clear();
+    if !text.contains(':') || options.mode == MatchMode::Regex {
+        return;
+    }
+    for key in stashfinder_core::search::macro_names(text) {
+        if let Some((name, _)) = stashfinder_core::search::builtin_type(&key) {
+            if let Some(category) = prefs.categories.iter().find(|c| c.name == name) {
+                options.filter_macros.insert(key, category_rule(category));
+            }
+        } else if let Some(preset) = prefs.filter_presets.iter().find(|p| p.keyword == key) {
+            options.filter_macros.insert(key, preset.rule.clone());
+        }
+    }
+}
+
 pub(super) fn combine_categories<'a>(
     rules: impl IntoIterator<Item = &'a FileFilter>,
 ) -> FileFilter {
@@ -211,6 +235,7 @@ pub(super) fn date_boundary(value: String, end: bool) -> Result<Option<String>> 
 }
 fn filter_from(options: &QueryOptions) -> FileFilter {
     FileFilter {
+        expression: options.expression.clone(),
         extensions: options.extensions.clone(),
         video_extensions: options.video_extensions.clone(),
         include_folders: options.include_folders,
@@ -262,34 +287,165 @@ impl Desktop {
             .into_iter()
             .find_map(|(key, _, rule)| (key.as_ref() == Some(id)).then_some(rule))
     }
-    pub(super) fn quick_filter(&self) {
-        let all = entries(&self.preferences.borrow());
-        let names = all.iter().map(|(_, name, _)| name.clone()).collect();
-        let Some(mut fields) = self.ask(
-            "应用筛选预设",
-            &[
-                Field::Choice("筛选预设", names, 0),
-                Field::Check("同时设为新搜索和浏览页的默认筛选", false),
-            ],
-        ) else {
-            return;
-        };
-        let (id, _, rule) = all[fields.choice()].clone();
-        if fields.check() {
-            let mut prefs = self.preferences.borrow().clone();
-            prefs.browse_filter = id;
-            if !self.save_preferences(prefs) {
+    fn current_filter(&self) -> FileFilter {
+        match &self.tabs.borrow().active().pane {
+            Page::Search(s) => filter_from(&s.request.options),
+            Page::Browse(b) => b.filter.clone().unwrap_or_default(),
+            _ => FileFilter::default(),
+        }
+    }
+
+    fn selected_filter(&self, filters: &[(Option<String>, String, FileFilter)]) -> Option<usize> {
+        // Personal filters can intentionally have the same conditions as a category.
+        let active = self.current_filter();
+        let tabs = self.tabs.borrow();
+        let selected = &tabs.active().filter_id;
+        filters
+            .iter()
+            .position(|(id, _, rule)| id == selected && *rule == active)
+            .or_else(|| filters.iter().position(|(_, _, rule)| *rule == active))
+    }
+
+    pub(super) fn sync_filter(&self) {
+        let filters = entries(&self.preferences.borrow());
+        let label = self
+            .selected_filter(&filters)
+            .map(|i| filters[i].1.as_str())
+            .unwrap_or("自定义");
+        if text(self.quick_filter) != label {
+            set_text(self.quick_filter, label);
+            self.status_parts_width.set(0);
+        }
+    }
+
+    fn filter_choices(&self) -> (Vec<(usize, String)>, Option<usize>) {
+        let prefs = self.preferences.borrow();
+        let filters = entries(&prefs);
+        let checked = self.selected_filter(&filters).map(|i| FILTER_FIRST + i);
+        let mut choices = Vec::new();
+        for (index, (id, label, _)) in filters.into_iter().enumerate() {
+            let command = FILTER_FIRST + index;
+            if index == prefs.categories.len() + 2 {
+                choices.push((0, String::new()));
+            }
+            let mut label = label.replace('&', "&&");
+            let keyword = match id.as_deref() {
+                Some("@folder") => Some("folder"),
+                Some(id) if id.starts_with("category:") => stashfinder_core::search::FILE_TYPES
+                    .iter()
+                    .find(|(name, _, _)| *name == label)
+                    .map(|(_, key, _)| *key),
+                Some(id) => prefs
+                    .filter_presets
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| p.keyword.as_str())
+                    .filter(|key| !key.is_empty()),
+                None => None,
+            };
+            if let Some(key) = keyword {
+                label.push_str(&format!("\t{key}:"));
+            }
+            choices.push((command, label));
+        }
+        (choices, checked)
+    }
+
+    pub(super) fn populate_filter_menu(&self, menu: HMENU) {
+        // SAFETY: Only rebuild the dynamic tail of the workspace's Search menu.
+        unsafe {
+            if menu != GetSubMenu(GetMenu(self.hwnd), 3) {
                 return;
             }
+            let mut count = GetMenuItemCount(Some(menu));
+            while count > 0 && GetMenuItemID(menu, count - 1) != files::PRESETS as u32 {
+                count -= 1;
+                let _ = DeleteMenu(menu, count as u32, MF_BYPOSITION);
+            }
+            let (choices, checked) = self.filter_choices();
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            for (id, name) in choices {
+                let flags = if id == 0 {
+                    MF_SEPARATOR
+                } else if checked == Some(id) {
+                    MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(menu, flags, id, &HSTRING::from(name));
+            }
         }
+    }
+
+    pub(super) fn quick_filter(&self) {
+        let (choices, checked) = self.filter_choices();
+        let items = choices
+            .iter()
+            .map(|(id, label)| (*id, label.as_str()))
+            .collect::<Vec<_>>();
+        if let Some(id) = self.choose_menu(&items, below_button(self.quick_filter), checked) {
+            self.select_filter(id - FILTER_FIRST);
+        }
+    }
+
+    pub(super) fn select_filter(&self, index: usize) {
+        let Some((id, _, rule)) = entries(&self.preferences.borrow()).into_iter().nth(index) else {
+            return;
+        };
         let mut tabs = self.tabs.borrow_mut();
         match &mut tabs.active_mut().pane {
             Page::Browse(b) => b.filter = (rule != FileFilter::default()).then_some(rule),
-            Page::Search(s) => files::apply_file_filter(&mut s.request, rule),
-            _ => return,
+            Page::Search(s) => {
+                self.pending_input.set(false);
+                s.request.text = text(self.query);
+                files::apply_file_filter(&mut s.request, rule);
+            }
+            Page::Overview | Page::Tasks => {
+                drop(tabs);
+                let mut search = Search::new(text(self.query), &self.preferences.borrow());
+                files::apply_file_filter(&mut search.request, rule);
+                self.open_tab(Page::Search(Box::new(search)));
+                self.tabs.borrow_mut().active_mut().filter_id = id;
+                self.sync_filter();
+                self.layout();
+                focus(self.query);
+                return;
+            }
         }
+        tabs.active_mut().filter_id = id;
         drop(tabs);
+        self.sync_filter();
+        self.layout();
         self.refresh_current();
+    }
+
+    pub(super) fn add_filter(&self) {
+        let mut prefs = self.preferences.borrow().clone();
+        let mut rule = self.current_filter();
+        if let Page::Search(s) = &self.tabs.borrow().active().pane
+            && rule.expression.is_empty()
+            && s.request.options.mode != MatchMode::Regex
+        {
+            rule.expression = text(self.query);
+        }
+        let Some((rule, _)) = modals::open_filter_modal(self.hwnd, &prefs, &rule, None, false)
+        else {
+            return;
+        };
+        let Some((name, keyword)) = modals::preset_identity(self.hwnd, &prefs, None) else {
+            return;
+        };
+        prefs.filter_presets.push(crate::preferences::FilterPreset {
+            id: next_id("user:"),
+            name,
+            keyword,
+            rule,
+        });
+        if self.save_preferences(prefs) {
+            self.sync_filter();
+            self.layout();
+            self.status("已添加筛选器");
+        }
     }
     pub(super) fn filter_dialog(&self) {
         let (rule, mut query) = {
@@ -311,6 +467,7 @@ impl Desktop {
         let Some((result, changes)) = applied else {
             return;
         };
+        let selected = saved_preset.as_ref().map(|p| p.id.clone());
         if let Some(preset) = saved_preset {
             let mut prefs = self.preferences.borrow().clone();
             prefs.filter_presets.push(preset);
@@ -325,6 +482,7 @@ impl Desktop {
             *query.options = options;
         }
         let mut tabs = self.tabs.borrow_mut();
+        tabs.active_mut().filter_id = selected;
         match (&mut tabs.active_mut().pane, query) {
             (Page::Search(s), Some(mut request)) => {
                 files::apply_file_filter(&mut request, result);
@@ -334,6 +492,8 @@ impl Desktop {
             _ => return,
         }
         drop(tabs);
+        self.sync_filter();
+        self.layout();
         self.refresh_current();
     }
     pub(super) fn manage_presets(&self) {
@@ -361,6 +521,7 @@ impl Desktop {
                 entry: r.options.scope.as_ref().map(|s| s.entry.clone()),
             });
         let mut options = *r.options;
+        bind_macros(&self.preferences.borrow(), &r.text, &mut options);
         options.scope = None;
         let mut prefs = self.preferences.borrow().clone();
         prefs.search_bookmarks.push(SearchBookmark {
@@ -429,7 +590,7 @@ impl Desktop {
     pub(super) fn about(&self) {
         self.open_settings_at(6);
     }
-    fn open_settings_at(&self, initial_page: usize) {
+    pub(super) fn open_settings_at(&self, initial_page: usize) {
         let visuals = self.visuals.clone();
         let paths = self.visual_paths();
         let prefs = self.preferences.borrow().clone();
@@ -525,6 +686,7 @@ impl Desktop {
                         return;
                     }
                     if outcome.prefs_changed {
+                        app.sync_filter();
                         app.layout();
                         app.status("设置已保存");
                     }
@@ -696,7 +858,6 @@ impl Desktop {
                 (files::ONLINE, search),
                 (files::OFFLINE, search),
                 (files::HISTORY, search),
-                (files::QUICK_FILTER, file),
                 (files::CANCEL_EXPORT, self.exporting.active()),
                 (library::CANCEL_OPERATION, self.file_operation_active()),
                 (
@@ -734,6 +895,7 @@ impl Desktop {
                 );
             }
             for (id, check) in [
+                (FILTER_BAR, self.preferences.borrow().show_filter_bar),
                 (STATUS, self.preferences.borrow().show_status_bar),
                 (PIN, self.pinned.get()),
                 (PREVIEW, preview),
@@ -795,6 +957,11 @@ mod tests {
             ],
             ..Preferences::default()
         };
+        let mut options = QueryOptions::default();
+        bind_macros(&prefs, r#"<image:|video:> "pic:""#, &mut options);
+        assert_eq!(options.filter_macros["image"].extensions, ["png"]);
+        assert_eq!(options.filter_macros["video"].video_extensions, ["mp4"]);
+        assert!(!options.filter_macros.contains_key("pic"));
         let choices = entries(&prefs);
         let combined = combine_categories([&choices[1].2, &choices[2].2, &choices[3].2]);
         assert!(combined.include_folders);

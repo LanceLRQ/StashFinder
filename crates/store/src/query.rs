@@ -158,7 +158,7 @@ impl ResultSet {
                     }
                     let row = &entry.row;
                     let mut record = row.record(&directory.path, &directory.folded);
-                    if !options.video_extensions.is_empty() {
+                    if query.uses_video() {
                         record.analysed_video =
                             source.video_results.get(row.object.as_ref()).copied();
                     }
