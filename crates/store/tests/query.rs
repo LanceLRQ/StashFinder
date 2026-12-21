@@ -94,6 +94,37 @@ fn folded_and_original_names_keep_unicode_case_and_extension_order() {
     }
 }
 
+#[cfg(feature = "query-bench")]
+#[test]
+fn large_search_keeps_complete_cross_partition_order_and_group_ids() {
+    let count = 350_003;
+    let disks = synthetic_sources(count);
+    let options = QueryOptions::default();
+    for text in ["深目录", "dupe:name;size"] {
+        let q = Query::compile(text, false, &options).unwrap();
+        let results = ResultSet::run(disks.clone(), &q, &options, &AtomicBool::new(false)).unwrap();
+        let dupe = !q.duplicate().is_empty();
+        assert_eq!(results.len(), count - usize::from(dupe));
+        assert_eq!(results.groups, if dupe { 100_000 } else { 0 });
+        let mut previous = None;
+        let mut group = 0;
+        for offset in (0..results.len()).step_by(100) {
+            for hit in results.page(offset, 100).unwrap() {
+                let key = (hit.file.name, hit.partition_id, hit.file.entry);
+                if previous
+                    .as_ref()
+                    .is_none_or(|prev: &(String, String, Vec<u8>)| prev.0 != key.0)
+                {
+                    group += 1;
+                }
+                assert!(previous.as_ref().is_none_or(|prev| prev < &key));
+                assert_eq!(hit.duplicate_group, dupe.then_some(group));
+                previous = Some(key);
+            }
+        }
+    }
+}
+
 #[test]
 fn result_visual_references_keep_the_query_snapshot_revision() {
     let options = QueryOptions::default();

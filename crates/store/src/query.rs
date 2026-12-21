@@ -70,6 +70,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
 };
 
 #[derive(Clone)]
@@ -108,86 +109,114 @@ impl ResultSet {
         options: &QueryOptions,
         cancel: &AtomicBool,
     ) -> Result<Self> {
+        ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
+        let count = sources.iter().map(|s| s.index.entries.len()).sum::<usize>();
+        let workers = thread::available_parallelism()
+            .map_or(1, |n| n.get().min(4))
+            .min(count.div_ceil(65_536).max(1));
+        // Split each partition across the same workers, even when one disk holds most records.
+        let scan = |worker: usize| -> Result<_> {
+            let mut rows = Vec::new();
+            let mut missing = 0;
+            for (s, source) in sources.iter().enumerate() {
+                let scope = options
+                    .scope
+                    .as_ref()
+                    .filter(|scope| scope.partition_id == source.id);
+                if options.scope.is_some() && scope.is_none() {
+                    continue;
+                }
+                let prefix = scope
+                    .map(|scope| {
+                        source
+                            .index
+                            .directory_ids
+                            .get(&scope.entry)
+                            .map(|i| source.index.directories[*i].as_str())
+                            .context("搜索目录已不存在")
+                    })
+                    .transpose()?;
+                let entries = &source.index.entries;
+                let chunk = entries.len().div_ceil(workers);
+                let start = (worker * chunk).min(entries.len());
+                let entries = &entries[start..(start + chunk).min(entries.len())];
+                for (i, entry) in entries.iter().enumerate() {
+                    ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
+                    if let Some(scope) = scope {
+                        if !scope.recursive
+                            && source.index.directory_entries[entry.parent] != scope.entry
+                        {
+                            continue;
+                        }
+                        let parent = &source.index.directories[entry.parent];
+                        let prefix = prefix.unwrap();
+                        if scope.recursive
+                            && !prefix.is_empty()
+                            && parent != prefix
+                            && !parent
+                                .strip_prefix(prefix)
+                                .is_some_and(|p| p.starts_with('\\'))
+                        {
+                            continue;
+                        }
+                    }
+                    let row = &entry.row;
+                    let mut record = row.record(
+                        &source.index.directories[entry.parent],
+                        &source.index.folded_directories[entry.parent],
+                    );
+                    if !options.video_extensions.is_empty() {
+                        record.analysed_video =
+                            source.video_results.get(row.object.as_ref()).copied();
+                    }
+                    if query.matches_record(&record, &source.mounts)? {
+                        let unknown = query.duplicate().iter().any(|f| match f {
+                            DuplicateField::Name => false,
+                            DuplicateField::Size => {
+                                row.kind == CachedKind::Folder || row.size.is_none()
+                            }
+                            DuplicateField::Modified => row.modified.is_none(),
+                        });
+                        if unknown {
+                            missing += 1;
+                            continue;
+                        }
+                        rows.push(Row {
+                            source: s.try_into()?,
+                            entry: (start + i).try_into()?,
+                            group: 0,
+                        });
+                    }
+                }
+            }
+            Ok((rows, missing))
+        };
+        let (rows, missing) = thread::scope(|scope| -> Result<_> {
+            let handles = (1..workers)
+                .map(|worker| scope.spawn(move || scan(worker)))
+                .collect::<Vec<_>>();
+            let (mut rows, mut missing) = scan(0)?;
+            for handle in handles {
+                let (more, skipped) = handle.join().expect("search worker panicked")?;
+                rows.extend(more);
+                missing += skipped;
+            }
+            Ok((rows, missing))
+        })?;
         let mut result = Self {
             sources,
-            rows: Vec::new(),
+            rows,
             groups: 0,
-            missing: 0,
+            missing,
         };
-        for (s, source) in result.sources.iter().enumerate() {
-            let scope = options
-                .scope
-                .as_ref()
-                .filter(|scope| scope.partition_id == source.id);
-            if options.scope.is_some() && scope.is_none() {
-                continue;
-            }
-            let prefix = scope
-                .map(|scope| {
-                    source
-                        .index
-                        .directory_ids
-                        .get(&scope.entry)
-                        .map(|i| source.index.directories[*i].as_str())
-                        .context("搜索目录已不存在")
-                })
-                .transpose()?;
-            for (i, entry) in source.index.entries.iter().enumerate() {
-                ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
-                if let Some(scope) = scope {
-                    if !scope.recursive
-                        && source.index.directory_entries[entry.parent] != scope.entry
-                    {
-                        continue;
-                    }
-                    let parent = &source.index.directories[entry.parent];
-                    let prefix = prefix.unwrap();
-                    if scope.recursive
-                        && !prefix.is_empty()
-                        && parent != prefix
-                        && !parent
-                            .strip_prefix(prefix)
-                            .is_some_and(|p| p.starts_with('\\'))
-                    {
-                        continue;
-                    }
-                }
-                let row = &entry.row;
-                let mut record = row.record(
-                    &source.index.directories[entry.parent],
-                    &source.index.folded_directories[entry.parent],
-                );
-                if !options.video_extensions.is_empty() {
-                    record.analysed_video = source.video_results.get(row.object.as_ref()).copied();
-                }
-                if query.matches_record(&record, &source.mounts)? {
-                    let unknown = query.duplicate().iter().any(|f| match f {
-                        DuplicateField::Name => false,
-                        DuplicateField::Size => {
-                            row.kind == CachedKind::Folder || row.size.is_none()
-                        }
-                        DuplicateField::Modified => row.modified.is_none(),
-                    });
-                    if unknown {
-                        result.missing += 1;
-                        continue;
-                    }
-                    result.rows.push(Row {
-                        source: s.try_into()?,
-                        entry: i.try_into()?,
-                        group: 0,
-                    });
-                }
-            }
-        }
         if !query.duplicate().is_empty() {
             let sources = &result.sources;
             let compare = |a: Row, b: Row| {
                 compare_dupe(sources, a, b, query.duplicate(), options.case_sensitive)
             };
-            sort(&mut result.rows, compare, cancel)?;
+            sort(&mut result.rows, compare, cancel, workers)?;
             let mut start = 0;
-            let mut kept = Vec::new();
+            let mut kept = 0;
             while start < result.rows.len() {
                 ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
                 let first = result.rows[start];
@@ -207,15 +236,18 @@ impl ResultSet {
                 });
                 if distinct {
                     result.groups += 1;
-                    for mut r in result.rows[start..end].iter().copied() {
+                    for i in start..end {
                         ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
+                        let mut r = result.rows[i];
                         r.group = result.groups.try_into()?;
-                        kept.push(r);
+                        result.rows[kept] = r;
+                        kept += 1;
                     }
                 }
                 start = end;
             }
-            result.rows = kept;
+            result.rows.truncate(kept);
+            result.rows.shrink_to_fit();
         }
         let sources = &result.sources;
         let folded_partitions = (options.sort == SortField::Partition && !options.case_sensitive)
@@ -291,6 +323,7 @@ impl ResultSet {
                     .then_with(|| ra.entry.cmp(&rb.entry))
             },
             cancel,
+            workers,
         )?;
         Ok(result)
     }
@@ -397,36 +430,62 @@ fn compare_dupe(s: &[Source], a: Row, b: Row, fields: &[DuplicateField], case: b
     cmp
 }
 // Small sorted runs and interruptible merges bound cancellation latency during sorting.
-fn sort(rows: &mut Vec<Row>, compare: impl Fn(Row, Row) -> Cmp, cancel: &AtomicBool) -> Result<()> {
-    for chunk in rows.chunks_mut(2048) {
-        ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
-        chunk.sort_unstable_by(|a, b| compare(*a, *b));
-    }
-    let mut width = 2048;
-    if rows.len() <= width {
-        ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
+fn sort(
+    rows: &mut [Row],
+    compare: impl Fn(Row, Row) -> Cmp + Sync,
+    cancel: &AtomicBool,
+    workers: usize,
+) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
+    if rows.len() <= 2048 {
+        rows.sort_unstable_by(|a, b| compare(*a, *b));
         return Ok(());
     }
-    let mut buffer = vec![Row::default(); rows.len()];
-    while width < rows.len() {
-        for start in (0..rows.len()).step_by(width * 2) {
-            let middle = (start + width).min(rows.len());
-            let end = (middle + width).min(rows.len());
-            let (mut a, mut b) = (start, middle);
-            for output in buffer.iter_mut().take(end).skip(start) {
-                ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
-                if b == end || (a < middle && compare(rows[a], rows[b]) != Cmp::Greater) {
-                    *output = rows[a];
-                    a += 1;
-                } else {
-                    *output = rows[b];
-                    b += 1;
-                }
-            }
-        }
-        std::mem::swap(rows, &mut buffer);
-        width *= 2;
-    }
+    let mut buffer = rows.to_vec();
+    sort_into(&mut buffer, rows, &compare, cancel, workers)
+}
+
+// Both slices start with the same rows. Each level merges into its caller's input.
+fn sort_into(
+    input: &mut [Row],
+    output: &mut [Row],
+    compare: &(impl Fn(Row, Row) -> Cmp + Sync),
+    cancel: &AtomicBool,
+    workers: usize,
+) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
+    if output.len() <= 2048 {
+        output.sort_unstable_by(|a, b| compare(*a, *b));
+        return Ok(());
+    }
+    let middle = input.len() / 2;
+    let (a, b) = input.split_at_mut(middle);
+    let (left, right) = output.split_at_mut(middle);
+    if workers > 1 && middle >= 65_536 {
+        thread::scope(|scope| -> Result<()> {
+            let other = scope.spawn(|| sort_into(left, a, compare, cancel, workers / 2));
+            sort_into(right, b, compare, cancel, workers - workers / 2)?;
+            other.join().expect("sort worker panicked")
+        })?;
+    } else {
+        sort_into(left, a, compare, cancel, 1)?;
+        sort_into(right, b, compare, cancel, 1)?;
+    }
+    if compare(a[a.len() - 1], b[0]) != Cmp::Greater {
+        left.copy_from_slice(a);
+        right.copy_from_slice(b);
+        return Ok(());
+    }
+    let (mut i, mut j) = (0, 0);
+    for row in output {
+        ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
+        if j == b.len() || (i < a.len() && compare(a[i], b[j]) != Cmp::Greater) {
+            *row = a[i];
+            i += 1;
+        } else {
+            *row = b[j];
+            j += 1;
+        }
+    }
     Ok(())
 }
