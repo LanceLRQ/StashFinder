@@ -843,11 +843,8 @@ impl stashfinder_service::scan::Source for ScanDisk {
         Ok(())
     }
 }
-#[test]
-fn scanning_filesystem_watches_only_registered_online_volumes_and_rescans_on_reconnect() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut catalog = Catalog::open(dir.path()).unwrap();
-    let observed = Observation {
+fn scan_observation(disk: &str, partition: &str) -> Observation {
+    Observation {
         candidate_id: "fat".into(),
         disk_number: None,
         model: None,
@@ -857,8 +854,8 @@ fn scanning_filesystem_watches_only_registered_online_volumes_and_rescans_on_rec
         mounts: vec![],
         identity: Identity {
             layout: Layout::Gpt {
-                disk: "disk".into(),
-                partition: "fat".into(),
+                disk: disk.into(),
+                partition: partition.into(),
             },
             filesystem: Some("exFAT".into()),
             serial: Some(Serial {
@@ -868,7 +865,106 @@ fn scanning_filesystem_watches_only_registered_online_volumes_and_rescans_on_rec
         },
         capacity: None,
         error: None,
+    }
+}
+
+#[test]
+fn slow_scan_allows_another_disk_but_serializes_sibling_partitions() {
+    struct SlowScan(Arc<AtomicBool>);
+    impl stashfinder_service::scan::Source for SlowScan {
+        fn verify(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn changed(&mut self) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        fn enumerate(
+            &self,
+            _: &[u16],
+            cancel: &AtomicBool,
+            _: &mut dyn FnMut(&[stashfinder_windows::scan::ScanEntry]) -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            self.0.store(true, Ordering::Release);
+            while !cancel.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            anyhow::bail!("cancelled")
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::open(dir.path()).unwrap();
+    let mut snapshot = Snapshot::default();
+    for (disk, name) in [("a", "slow"), ("a", "sibling"), ("b", "fast")] {
+        let row = catalog
+            .prepare(&scan_observation(disk, name), name)
+            .unwrap();
+        catalog.finish(&row.partition_id).unwrap();
+        snapshot.assets.push(Asset {
+            registration: catalog.get(&row.partition_id).unwrap(),
+            capacity_error: None,
+            connection: "online".into(),
+            mounts: vec![],
+            error: None,
+        });
+    }
+    assert_eq!(
+        snapshot.assets[0].registration.disk_id,
+        snapshot.assets[1].registration.disk_id
+    );
+    let entered = Arc::new(AtomicBool::new(false));
+    let gate = entered.clone();
+    let worker = Runner::start_with_sources(
+        dir.path().into(),
+        |_| unreachable!(),
+        move |asset| {
+            if asset.registration.name == "slow" {
+                return Ok(Box::new(SlowScan(gate.clone())));
+            }
+            Ok(Box::new(ScanDisk {
+                reads: Default::default(),
+                changed: Default::default(),
+            }))
+        },
+    );
+    worker.set_enabled(false).unwrap();
+    wait_until(|| worker.ready());
+    let scan = |i: usize| {
+        worker
+            .scan(
+                &snapshot.assets[i].registration.partition_id,
+                IndexMode::ScanOnly,
+                &snapshot,
+            )
+            .unwrap()
     };
+    let slow = scan(0);
+    wait_until(|| entered.load(Ordering::Acquire));
+    let sibling = scan(1);
+    let timer = Instant::now();
+    let fast = scan(2);
+    let state = |id: &str| {
+        worker
+            .tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .state
+    };
+    wait_until(|| state(&fast) == "completed" || timer.elapsed() > Duration::from_secs(2));
+    eprintln!("second disk after {:?}: {}", timer.elapsed(), state(&fast));
+    assert_eq!(state(&sibling), "queued");
+    assert_eq!(state(&fast), "completed");
+    worker.cancel(&slow).unwrap();
+    wait_until(|| state(&sibling) == "completed");
+    assert_eq!(state(&slow), "cancelled");
+}
+
+#[test]
+fn scanning_filesystem_watches_only_registered_online_volumes_and_rescans_on_reconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = Catalog::open(dir.path()).unwrap();
+    let observed = scan_observation("disk", "fat");
     let row = catalog.prepare(&observed, "FAT").unwrap();
     catalog.finish(&row.partition_id).unwrap();
     let mut snapshot = Snapshot {

@@ -24,8 +24,8 @@ use std::{
 };
 
 pub(crate) type Cache = Arc<Mutex<HashMap<String, Arc<SearchIndex>>>>;
-type SourceFactory = dyn Fn(&Asset) -> Result<Box<dyn Source>> + Send + 'static;
-type ScanFactory = dyn Fn(&Asset) -> Result<Box<dyn scan::Source>> + Send + 'static;
+type SourceFactory = dyn Fn(&Asset) -> Result<Box<dyn Source>> + Send + Sync + 'static;
+type ScanFactory = dyn Fn(&Asset) -> Result<Box<dyn scan::Source>> + Send + Sync + 'static;
 
 #[derive(Default)]
 pub(crate) struct Startup {
@@ -70,13 +70,25 @@ pub struct Runner {
 struct Shared {
     root: PathBuf,
     tasks: Mutex<Result<Tasks, String>>,
-    snapshot: Mutex<Snapshot>,
+    schedule: Mutex<Schedule>,
     pub states: Arc<Mutex<HashMap<String, IndexStatus>>>,
     pub caches: Cache,
     startup: Arc<Startup>,
-    active: Mutex<Option<(String, Arc<AtomicBool>)>>,
+    active: Mutex<HashMap<String, Running>>,
     stop: AtomicBool,
     ready: AtomicBool,
+}
+struct Running {
+    partition: String,
+    disk: String,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Schedule {
+    snapshot: Snapshot,
+    // Keep each physical disk on the same worker across refreshes and drive-letter changes.
+    workers: HashMap<String, usize>,
 }
 
 fn eligible(asset: &Asset) -> bool {
@@ -182,14 +194,14 @@ impl Runner {
     }
     pub fn start_with_source(
         root: PathBuf,
-        source: impl Fn(&Asset) -> Result<Box<dyn Source>> + Send + 'static,
+        source: impl Fn(&Asset) -> Result<Box<dyn Source>> + Send + Sync + 'static,
     ) -> Self {
         Self::start_with_sources(root, source, scan::Native::open)
     }
     pub fn start_with_sources(
         root: PathBuf,
-        source: impl Fn(&Asset) -> Result<Box<dyn Source>> + Send + 'static,
-        scanner: impl Fn(&Asset) -> Result<Box<dyn scan::Source>> + Send + 'static,
+        source: impl Fn(&Asset) -> Result<Box<dyn Source>> + Send + Sync + 'static,
+        scanner: impl Fn(&Asset) -> Result<Box<dyn scan::Source>> + Send + Sync + 'static,
     ) -> Self {
         let tasks = Tasks::open(&root)
             .and_then(|mut tasks| {
@@ -200,11 +212,11 @@ impl Runner {
         let shared = Arc::new(Shared {
             root,
             tasks: Mutex::new(tasks),
-            snapshot: Mutex::new(Snapshot::default()),
+            schedule: Mutex::default(),
             states: Arc::new(Mutex::new(HashMap::new())),
             caches: Arc::new(Mutex::new(HashMap::new())),
             startup: Arc::new(Startup::default()),
-            active: Mutex::new(None),
+            active: Mutex::default(),
             stop: AtomicBool::new(false),
             ready: AtomicBool::new(false),
         });
@@ -263,20 +275,15 @@ impl Runner {
             return Ok(Response::AnalysisOffline);
         };
         if result.is_none()
-            && let Some((id, _)) = self
+            && self
                 .shared
                 .active
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
+                .values()
+                .any(|task| task.disk == asset.registration.disk_id)
         {
-            let partition = self.shared.with_tasks(|t| Ok(t.get(id)?.partition_id))?;
-            if snapshot.assets.iter().any(|a| {
-                a.registration.partition_id == partition
-                    && a.registration.disk_id == asset.registration.disk_id
-            }) {
-                return Ok(Response::AnalysisBusy);
-            }
+            return Ok(Response::AnalysisBusy);
         }
         let path = catalog.volume_path(&reference.filesystem_id)?;
         if let Some(result) = result {
@@ -324,15 +331,14 @@ impl Runner {
     pub fn observe(&self, snapshot: Snapshot) {
         let active = self.shared.active.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.shared.with_tasks(|tasks| {
-            if let Some((id, cancel)) = &*active {
-                let task = tasks.get(id)?;
+            for task in active.values() {
                 if snapshot.error.is_some()
                     || !snapshot
                         .assets
                         .iter()
-                        .any(|a| a.registration.partition_id == task.partition_id && eligible(a))
+                        .any(|a| a.registration.partition_id == task.partition && eligible(a))
                 {
-                    cancel.store(true, Ordering::Release);
+                    task.cancel.store(true, Ordering::Release);
                 }
             }
             if !snapshot.busy && snapshot.error.is_none() {
@@ -398,11 +404,31 @@ impl Runner {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|id, _| registered(id));
         }
-        *self
+        let mut schedule = self
             .shared
-            .snapshot
+            .schedule
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = snapshot;
+            .unwrap_or_else(|e| e.into_inner());
+        let mut load = [0usize; 2];
+        let online: HashSet<_> = snapshot
+            .assets
+            .iter()
+            .filter(|a| eligible(a))
+            .map(|a| &a.registration.disk_id)
+            .collect();
+        for disk in &online {
+            if let Some(&worker) = schedule.workers.get(*disk) {
+                load[worker] += 1;
+            }
+        }
+        for disk in online {
+            schedule.workers.entry(disk.clone()).or_insert_with(|| {
+                let worker = usize::from(load[0] > load[1]);
+                load[worker] += 1;
+                worker
+            });
+        }
+        schedule.snapshot = snapshot;
     }
     pub fn tasks(&self) -> Result<Vec<Task>> {
         self.shared.with_tasks(|t| t.list())
@@ -630,10 +656,8 @@ impl Runner {
     pub fn cancel(&self, id: &str) -> Result<()> {
         let active = self.shared.active.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.with_tasks(|t| t.cancel(id))?;
-        if let Some((running, cancel)) = &*active
-            && running == id
-        {
-            cancel.store(true, Ordering::Release);
+        if let Some(task) = active.get(id) {
+            task.cancel.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -647,11 +671,8 @@ impl Runner {
         let active = self.shared.active.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.with_tasks(|t| {
             t.set_paused(partition, paused)?;
-            if paused
-                && let Some((id, cancel)) = &*active
-                && t.get(id)?.partition_id == partition
-            {
-                cancel.store(true, Ordering::Release);
+            if paused && let Some(task) = active.values().find(|task| task.partition == partition) {
+                task.cancel.store(true, Ordering::Release);
             }
             Ok(())
         })
@@ -681,8 +702,14 @@ impl Runner {
 impl Drop for Runner {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        if let Some((_, cancel)) = &*self.shared.active.lock().unwrap_or_else(|e| e.into_inner()) {
-            cancel.store(true, Ordering::Release);
+        for task in self
+            .shared
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            task.cancel.store(true, Ordering::Release);
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -798,6 +825,13 @@ fn run(shared: Arc<Shared>, factory: Box<SourceFactory>, scan_factory: Box<ScanF
         load();
     });
     shared.ready.store(true, Ordering::Release);
+    thread::scope(|scope| {
+        scope.spawn(|| run_tasks(&shared, &*factory, &*scan_factory, 1));
+        run_tasks(&shared, &*factory, &*scan_factory, 0);
+    });
+}
+
+fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactory, worker: usize) {
     let mut failures: HashMap<String, (u32, Instant)> = HashMap::new();
     let mut last_check = Instant::now() - Duration::from_secs(3);
     let mut position = 0usize;
@@ -806,11 +840,19 @@ fn run(shared: Arc<Shared>, factory: Box<SourceFactory>, scan_factory: Box<ScanF
     let mut dirty = HashSet::<String>::new();
     let mut scanned = HashMap::<String, Instant>::new();
     while !shared.stop.load(Ordering::Acquire) {
-        let snapshot = shared
-            .snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let snapshot = {
+            let schedule = shared.schedule.lock().unwrap_or_else(|e| e.into_inner());
+            let mut snapshot = schedule.snapshot.clone();
+            snapshot.assets.retain(|asset| {
+                schedule
+                    .workers
+                    .get(&asset.registration.disk_id)
+                    .copied()
+                    .unwrap_or(0)
+                    == worker
+            });
+            snapshot
+        };
         failures.retain(|id, _| {
             snapshot
                 .assets
@@ -827,6 +869,10 @@ fn run(shared: Arc<Shared>, factory: Box<SourceFactory>, scan_factory: Box<ScanF
                     .with_tasks(|t| Ok(t.enabled()? && !t.paused(id)?))
                     .unwrap_or(false)
         });
+        if snapshot.assets.is_empty() {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         let selected = shared.with_tasks(|tasks| {
             let enabled = tasks.enabled()?;
             let mut rows = tasks.list()?;
@@ -838,17 +884,20 @@ fn run(shared: Arc<Shared>, factory: Box<SourceFactory>, scan_factory: Box<ScanF
                 {
                     continue;
                 }
-                let asset = snapshot
+                let Some(asset) = snapshot
                     .assets
                     .iter()
-                    .find(|a| a.registration.partition_id == task.partition_id);
-                if snapshot.error.is_some() || asset.is_none_or(|a| !eligible(a)) {
+                    .find(|a| a.registration.partition_id == task.partition_id)
+                else {
+                    continue;
+                };
+                if snapshot.error.is_some() || !eligible(asset) {
                     if task.state != "waiting" {
                         tasks.set_state(&task.id, "waiting", Some("等待分区接入且身份确认"))?;
                     }
                     continue;
                 }
-                return Ok(Some((task, asset.expect("checked").clone())));
+                return Ok(Some((task, asset.clone())));
             }
             Ok(None)
         });
@@ -1042,7 +1091,14 @@ fn run(shared: Arc<Shared>, factory: Box<SourceFactory>, scan_factory: Box<ScanF
                             return Ok(false);
                         }
                         t.set_state(&task.id, "running", None)?;
-                        *active = Some((task.id.clone(), cancel.clone()));
+                        active.insert(
+                            task.id.clone(),
+                            Running {
+                                partition: task.partition_id.clone(),
+                                disk: asset.registration.disk_id.clone(),
+                                cancel: cancel.clone(),
+                            },
+                        );
                         Ok(true)
                     })
                     .unwrap_or(false)
@@ -1275,7 +1331,7 @@ fn run(shared: Arc<Shared>, factory: Box<SourceFactory>, scan_factory: Box<ScanF
                     }
                 }
             });
-            *active = None;
+            active.remove(&task.id);
         } else {
             thread::sleep(Duration::from_millis(100));
         }
