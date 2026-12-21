@@ -7,6 +7,7 @@ pub mod initial;
 mod memory_index;
 pub mod search;
 pub mod tasks;
+pub mod thumbnail_library;
 pub mod volume;
 
 use anyhow::{Result, ensure};
