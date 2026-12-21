@@ -105,13 +105,8 @@ pub fn read_with_sync(
         }))
     })?;
     let tx = db.transaction()?;
-    ensure!(
-        matches!(
-            tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            3..=7
-        ),
-        "目录库需要升级，请等待服务初始化"
-    );
+    let schema: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    ensure!(matches!(schema, 3..=7), "目录库需要升级，请等待服务初始化");
     let manifest: String =
         tx.query_row("SELECT value FROM manifest WHERE id=1", [], |r| r.get(0))?;
     let manifest: serde_json::Value = serde_json::from_str(&manifest)?;
@@ -224,7 +219,12 @@ pub fn read_with_sync(
     } else {
         "ASC"
     };
-    let mut statement=tx.prepare(&format!("SELECT p.id,p.object,p.name,o.kind,o.size,o.created,o.modified,o.attributes {children} ORDER BY o.kind DESC,{field} {direction},p.id LIMIT 101 OFFSET ?4"))?;
+    let version = if schema >= 7 {
+        "o.content_version"
+    } else {
+        "NULL"
+    };
+    let mut statement=tx.prepare(&format!("SELECT p.id,p.object,p.name,o.kind,o.size,o.created,o.modified,o.attributes,{version} {children} ORDER BY o.kind DESC,{field} {direction},p.id LIMIT 101 OFFSET ?4"))?;
     let mut rows = statement.query(params![
         generation,
         location,
@@ -248,6 +248,7 @@ pub fn read_with_sync(
             created: decode_time(row.get(5)?)?,
             modified: decode_time(row.get(6)?)?,
             attributes: row.get(7)?,
+            content_version: row.get::<_, Option<i64>>(8)?.map(|v| v.to_string()),
         };
         let size = serde_json::to_vec(&entry)?.len() + 1;
         if page.entries.len() == 100

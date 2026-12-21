@@ -49,6 +49,7 @@ struct CachedEntry {
     row: CachedRow,
 }
 struct ObjectMetadata {
+    content_version: Option<i64>,
     folder: bool,
     size: Option<u64>,
     created: Option<u64>,
@@ -62,6 +63,7 @@ struct DirectoryNode {
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct CachedRow {
+    content_version: Option<i64>,
     #[serde(with = "serde_bytes")]
     entry: Box<[u8]>,
     #[serde(with = "serde_bytes")]
@@ -132,6 +134,7 @@ impl CachedRow {
             size: self.size.map(|n| n.to_string()),
             created: self.created.map(|n| n.to_string()),
             modified: self.modified.map(|n| n.to_string()),
+            content_version: self.content_version.map(|n| n.to_string()),
         }
     }
 }
@@ -199,7 +202,7 @@ impl SearchIndex {
         // Read the tables in row order to avoid a B-tree lookup per path.
         let mut objects = HashMap::new();
         let mut statement = volume.db.prepare(
-            "SELECT id,kind,size,created,modified,attributes FROM objects NOT INDEXED WHERE generation=?1",
+            "SELECT id,kind,size,created,modified,attributes,content_version FROM objects NOT INDEXED WHERE generation=?1",
         )?;
         let mut rows = statement.query([generation])?;
         while let Some(row) = rows.next()? {
@@ -212,6 +215,7 @@ impl SearchIndex {
                     created: decode_time_value(row.get_ref(3)?.as_blob_or_null()?)?,
                     modified: decode_time_value(row.get_ref(4)?.as_blob_or_null()?)?,
                     attributes: row.get(5)?,
+                    content_version: row.get(6)?,
                     seen: false,
                 },
             );
@@ -259,6 +263,7 @@ impl SearchIndex {
                     size: object.size.map(|n| n as u64),
                     created: object.created.map(u64::from_le_bytes),
                     modified: object.modified.map(u64::from_le_bytes),
+                    content_version: None,
                     attributes: object.attributes,
                     seen: false,
                 },
@@ -337,6 +342,7 @@ impl SearchIndex {
                     size: object.size,
                     created: object.created,
                     modified: object.modified,
+                    content_version: object.content_version,
                     attributes: object.attributes,
                 },
             });

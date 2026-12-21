@@ -10,6 +10,7 @@ fn row() -> SearchRow {
         size: Some("0".into()),
         created: None,
         modified: None,
+        content_version: None,
         attributes: 0,
     }
 }

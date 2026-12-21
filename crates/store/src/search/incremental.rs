@@ -125,6 +125,7 @@ impl FileChanges {
         objects: &[Object],
         entries: &[Entry],
         removed: &[Vec<u8>],
+        writes: &HashSet<[u8; 8]>,
     ) -> Result<bool> {
         if self.batches > 0 && self.generation != generation {
             return Ok(false);
@@ -157,13 +158,16 @@ impl FileChanges {
              JOIN objects o ON o.generation=p.generation AND o.id=p.object
              WHERE p.generation=?1 AND p.object=?2",
         )?;
+        // An object may be invalidated before new metadata is available.
         for id in objects
             .iter()
             .map(|o| &o.id)
             .chain(removed)
             .chain(&descendants)
+            .map(Vec::as_slice)
+            .chain(writes.iter().map(|id| id.as_slice()))
         {
-            if !self.objects.insert(id.clone()) {
+            if !self.objects.insert(id.to_vec()) {
                 continue;
             }
             if self.objects.len() > MAX_CHANGES {
@@ -175,7 +179,7 @@ impl FileChanges {
                     self.directories.insert(
                         row.get(0)?,
                         DirectoryLink {
-                            object: id.clone(),
+                            object: id.to_vec(),
                             parent: row.get(1)?,
                             name: row.get(2)?,
                         },
@@ -232,7 +236,7 @@ impl SearchIndex {
         let mut changed = HashMap::new();
         let mut updated = Vec::new();
         let mut paths = tx.prepare(
-            "SELECT p.id,p.parent,p.name,o.size,o.created,o.modified,o.attributes,o.kind
+            "SELECT p.id,p.parent,p.name,o.size,o.created,o.modified,o.attributes,o.kind,o.content_version
              FROM paths p JOIN objects o ON o.generation=p.generation AND o.id=p.object
              WHERE p.generation=?1 AND p.object=?2",
         )?;
@@ -290,6 +294,7 @@ impl SearchIndex {
                     created: decode_time_value(row.get_ref(4)?.as_blob_or_null()?)?,
                     modified: decode_time_value(row.get_ref(5)?.as_blob_or_null()?)?,
                     attributes: row.get(6)?,
+                    content_version: row.get(8)?,
                 };
                 updated.push((parent.to_vec(), row));
             }
@@ -340,6 +345,7 @@ fn a_split_page_keeps_order_positions_and_untouched_pages() {
             size: None,
             created: None,
             modified: None,
+            content_version: None,
             attributes: 0,
         },
     };

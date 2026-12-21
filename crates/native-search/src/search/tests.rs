@@ -50,6 +50,7 @@ async fn cold_start_retries_then_paging_sort_and_close_share_a_snapshot() {
                                 size: None,
                                 created: None,
                                 modified: None,
+                                content_version: None,
                             },
                             partition_id: "p".into(),
                             filesystem_id: "f".into(),

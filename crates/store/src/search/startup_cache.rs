@@ -13,7 +13,7 @@ use std::{
     time::Instant,
 };
 
-const MAGIC: &[u8; 8] = b"SFSC\x04\0\0\0";
+const MAGIC: &[u8; 8] = b"SFSC\x05\0\0\0";
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(PartialEq, Serialize, Deserialize)]

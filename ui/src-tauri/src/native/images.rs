@@ -47,23 +47,25 @@ fn needs_file_image(extension: &str, online: bool, grid: bool) -> bool {
             "exe" | "lnk" | "ico" | "url" | "scr" | "cpl" | "cur" | "ani" | "appref-ms"
         )
 }
-type EntryIconKey = (stashfinder_core::file_operations::EntryRef, Vec<u8>, bool);
+// Revision belongs to the whole volume. Only the file itself, its generation
+// and its availability determine whether a loaded image is still usable.
+type EntryIconKey = (
+    String,
+    String,
+    String,
+    stashfinder_core::index::SearchRow,
+    bool,
+);
 fn entry_key(record: &operations::FileRecord) -> EntryIconKey {
     (
-        record.reference.clone(),
-        record.row.object.clone(),
+        record.reference.partition_id.clone(),
+        record.reference.filesystem_id.clone(),
+        record.reference.generation.clone(),
+        record.row.clone(),
         record.online,
     )
 }
-type PreviewIdentity = (
-    EntryIconKey,
-    Option<String>,
-    Option<String>,
-    String,
-    bool,
-    Option<u64>,
-    bool,
-);
+type PreviewIdentity = (EntryIconKey, String, bool, Option<u64>, bool);
 
 #[derive(Default)]
 pub(super) struct Images {
@@ -173,6 +175,7 @@ fn visible_type_icons() -> Result<()> {
                 size: Some("20".into()),
                 created: None,
                 modified: None,
+                content_version: None,
             };
             search.rows.insert(
                 i,
@@ -248,6 +251,11 @@ fn visible_type_icons() -> Result<()> {
         };
         app.files_notify(&hint.hdr, LPARAM((&raw const hint) as isize));
         let visible = app.visible_range();
+        let loaded = app.record(1).unwrap();
+        app.images
+            .entry_icons
+            .borrow_mut()
+            .insert(entry_key(&loaded), 91);
         // Keep the async queue in flight until the next message pump.
         app.load_images();
         let pending = app
@@ -275,6 +283,11 @@ fn visible_type_icons() -> Result<()> {
             .borrow()
             .values()
             .any(|id| id == &pending);
+        let reused = app.row_image(1);
+        if let Page::Search(search) = &mut app.tabs.borrow_mut().active_mut().pane {
+            search.rows.get_mut(&1).unwrap().file.size = Some("21".into());
+        }
+        let stale = app.row_image(1);
         send(app.list, LVM_ENSUREVISIBLE, 39, 0);
         let scrolled = app.visible_range();
         app.load_images();
@@ -288,6 +301,11 @@ fn visible_type_icons() -> Result<()> {
         DESKTOP.set(None);
         DestroyWindow(hwnd)?;
         assert_eq!(icons.len(), 5);
+        assert_eq!(
+            reused, 91,
+            "an unrelated index change discarded a loaded thumbnail"
+        );
+        assert_ne!(stale, 91, "changed files must reload their thumbnail");
         assert!(
             kept,
             "a refresh of unchanged visible files cancelled the queued preview"
@@ -862,8 +880,6 @@ impl Desktop {
         let next_identity = record.as_ref().map(|r| {
             (
                 entry_key(r),
-                r.row.size.clone(),
-                r.row.modified.clone(),
                 r.connection.clone(),
                 r.partial,
                 r.indexed_at,
@@ -876,12 +892,21 @@ impl Desktop {
         {
             return;
         }
+        let keep_picture = self.images.preview_key.get().is_some()
+            && !self.images.bitmap.get().is_invalid()
+            && self
+                .images
+                .preview_identity
+                .borrow()
+                .as_ref()
+                .zip(next_identity.as_ref())
+                .is_some_and(|(old, new)| old.0 == new.0);
         if let Some(request) = self.images.preview_request.take() {
             visuals::cancel(&self.visuals, &request);
         }
         self.images.preview_key.set(None);
         *self.images.preview_identity.borrow_mut() = next_identity;
-        if !self.images.bitmap.get().is_invalid() {
+        if !keep_picture && !self.images.bitmap.get().is_invalid() {
             self.display_picture(HBITMAP::default());
         }
         if !enabled {
@@ -986,7 +1011,15 @@ impl Desktop {
                 state_tone,
             )),
             capacity: None,
-            thumbnail_caption: (!is_folder).then(|| "正在读取缩略图…".into()),
+            thumbnail_caption: if keep_picture {
+                self.inspector_state
+                    .model
+                    .borrow()
+                    .thumbnail_caption
+                    .clone()
+            } else {
+                (!is_folder).then(|| "正在读取缩略图…".into())
+            },
             fields: vec![
                 ("物理硬盘".into(), disk),
                 (
@@ -1014,7 +1047,7 @@ impl Desktop {
         };
         self.set_inspector(base_model.clone());
         self.images.preview_key.set(key);
-        if is_folder {
+        if is_folder || keep_picture {
             return;
         }
         let request = self.image_id("preview");

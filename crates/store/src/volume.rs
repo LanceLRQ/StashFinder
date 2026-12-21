@@ -342,9 +342,12 @@ impl Volume {
             params![generation, incremental], |r| r.get(0),
         )?;
         ensure!(writable, "索引代次不存在或已经发布");
+        let mut invalidated: std::collections::HashSet<_> =
+            content_changes.iter().map(|id| id.to_le_bytes()).collect();
         let mut tracked = self.file_changes.take();
         if let Some(change) = &mut tracked
-            && (!incremental || !change.record(&tx, generation, objects, entries, removed)?)
+            && (!incremental
+                || !change.record(&tx, generation, objects, entries, removed, &invalidated)?)
         {
             tracked = None;
         }
@@ -352,8 +355,6 @@ impl Volume {
             "UPDATE generations SET complete=0,revision=revision+1 WHERE id=?1",
             [generation],
         )?;
-        let mut invalidated: std::collections::HashSet<_> =
-            content_changes.iter().map(|id| id.to_le_bytes()).collect();
         for id in removed {
             invalidated.remove(id.as_slice());
             // Keep the small recursive frontier outermost so each lookup uses paths_parent.

@@ -23,7 +23,7 @@ pub struct IndexStatus {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SearchRow {
     pub entry: Vec<u8>,
     pub parent: Vec<u8>,
@@ -35,6 +35,9 @@ pub struct SearchRow {
     pub size: Option<String>,
     pub created: Option<String>,
     pub modified: Option<String>,
+    // USN data writes can leave the size and timestamps unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_version: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

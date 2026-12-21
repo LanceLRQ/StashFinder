@@ -34,6 +34,7 @@ fn synthetic_range(start: usize, count: usize) -> Source {
                     size: Some((i % 10000) as u64 * 1048576),
                     created: Some(133000000000000000),
                     modified: Some(133000000000000000),
+                    content_version: None,
                 },
             }
         })

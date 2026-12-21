@@ -344,6 +344,7 @@ mod tests {
                     size: None,
                     created: None,
                     modified: Some("116444736000000001".into()),
+                    content_version: None,
                 },
             })
             .collect::<Vec<_>>();

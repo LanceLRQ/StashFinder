@@ -356,6 +356,7 @@ impl Query {
                 size: None,
                 created: None,
                 modified: None,
+                content_version: None,
             },
             mounts,
         )

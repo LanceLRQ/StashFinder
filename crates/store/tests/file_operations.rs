@@ -132,6 +132,7 @@ fn preview_survives_unrelated_sync_but_rejects_changed_files_and_paths() {
         size: None,
         created: None,
         modified: None,
+        content_version: None,
     };
     let sql = rusqlite::Connection::open(&path).unwrap();
     sql.execute_batch(
@@ -482,6 +483,74 @@ fn missing_scan_identity_stays_explicit_and_malformed_names_are_rejected() {
     )
     .unwrap();
     assert!(file_operations::resolve(&path, &reference, false).is_err());
+}
+
+#[test]
+fn content_only_updates_reach_both_live_search_and_directory_thumbnails() {
+    use stashfinder_core::search::Query;
+    use stashfinder_store::search::SearchIndex;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v.sqlite");
+    let (mut db, reference) = fixture(&path);
+    let generation = reference.generation.parse().unwrap();
+    let cursor = Cursor {
+        journal: 1u64.to_le_bytes().to_vec(),
+        next: 1,
+    };
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE generations SET journal=?1,next_usn=0",
+            [&cursor.journal],
+        )
+        .unwrap();
+    let row = |index: &SearchIndex| {
+        let query = Query::compile("link.txt", false, &Default::default()).unwrap();
+        index
+            .search(&query, &[], 1, &false.into())
+            .unwrap()
+            .rows
+            .remove(0)
+    };
+    let before = SearchIndex::load(&db).unwrap().unwrap();
+    db.track_file_changes();
+    db.apply_incremental_with_content_changes(
+        generation,
+        Changes {
+            objects: &[],
+            entries: &[],
+            removed: &[],
+            pending: &[],
+            cursor: Some(&cursor),
+            replace_links: false,
+        },
+        &[8],
+    )
+    .unwrap();
+    db.finish_incremental(generation).unwrap();
+    let after = row(&before.refresh_files(&db).unwrap().unwrap());
+    assert_ne!(
+        row(&before),
+        after,
+        "same size and timestamps must not hide a content write"
+    );
+    assert_eq!(row(&SearchIndex::load(&db).unwrap().unwrap()), after);
+    let page = stashfinder_store::browse::read(
+        &path,
+        &stashfinder_core::browse::DirectoryRequest {
+            partition_id: "p".into(),
+            filesystem_id: "fs".into(),
+            generation: None,
+            revision: None,
+            parent: None,
+            offset: 0,
+            folders_only: false,
+            sort: Default::default(),
+            filter: None,
+        },
+    )
+    .unwrap();
+    assert!(page.entries.contains(&after));
 }
 
 #[test]
