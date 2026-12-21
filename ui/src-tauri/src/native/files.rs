@@ -230,7 +230,7 @@ impl Desktop {
             self.files_submit(false);
         }
         let positions = self.selection();
-        let top = send(self.list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+        let top = self.visible_range().0;
         let mut tabs = self.tabs.borrow_mut();
         let tab = tabs.active_mut();
         tab.selected = positions;
@@ -497,7 +497,6 @@ impl Desktop {
             )
         };
         if reset {
-            self.view_hint.set(None);
             self.apply_selection(&Selection::None);
             self.apply_columns();
             self.set_view(layout);
@@ -577,7 +576,7 @@ impl Desktop {
                     self.apply_selection(desired);
                 }
                 drop(tabs);
-                let cur_top = send(self.list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+                let cur_top = self.visible_range().0;
                 let target_top = top.min(count - 1);
                 if cur_top != target_top {
                     send(self.list, LVM_ENSUREVISIBLE, target_top, 0);
@@ -1199,14 +1198,7 @@ impl Desktop {
                 LVN_ITEMCHANGED | LVN_ODSTATECHANGED if !self.changing.get() => {
                     self.defer_preview()
                 }
-                LVN_ODCACHEHINT => {
-                    self.queue_images();
-                    let hint = &*(l.0 as *const NMLVCACHEHINT);
-                    self.view_hint.set(Some((
-                        hint.iFrom.max(0) as usize,
-                        hint.iTo.max(hint.iFrom) as usize + 1,
-                    )));
-                }
+                LVN_ODCACHEHINT => self.queue_images(),
                 LVN_BEGINDRAG => self.operate(DRAG),
                 NM_DBLCLK => self.operate(OPEN),
                 NM_RCLICK => {
@@ -1851,6 +1843,9 @@ impl Desktop {
                 }
                 if active {
                     app.present_in_place(initial, dirty);
+                    if navigating {
+                        chrome::invalidate(app.list);
+                    }
                     if tree_changed {
                         app.sync_tree_location();
                     }

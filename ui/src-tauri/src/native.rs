@@ -173,7 +173,6 @@ struct Desktop {
     exported_snapshot: Cell<Option<u64>>,
     columns: RefCell<files::Columns>,
     preview_due: Cell<bool>,
-    view_hint: Cell<Option<(usize, usize)>>,
     images: images::Images,
     visuals: std::sync::Arc<crate::visuals::Visuals>,
     tray: bool,
@@ -726,7 +725,6 @@ impl Desktop {
             exported_snapshot: Cell::new(None),
             columns: RefCell::new(files::Columns::load(&config)),
             preview_due: Cell::new(false),
-            view_hint: Cell::new(None),
             images: Default::default(),
             visuals: Default::default(),
             sender,
@@ -1889,7 +1887,7 @@ impl Desktop {
         } else {
             if !runtime::deferred() {
                 let path = self.config_path.borrow().with_extension("tabs.json");
-                let top = send(self.list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+                let top = self.visible_range().0;
                 self.tabs.borrow_mut().active_mut().top = top;
                 let saved = self
                     .tabs

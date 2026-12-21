@@ -224,9 +224,32 @@ fn visible_type_icons() -> Result<()> {
             "40 rows, slots={}, cold_us={cold:?}, warm_us={warm:?}",
             icons.len()
         );
+        // A partial repaint must not hide the rest of the grid from thumbnail loading
+        // or from the next directory's redraw.
+        app.set_view(crate::preferences::FileView::Large);
+        place(app.list, 0, 0, 1000, 480);
+        let hint = NMLVCACHEHINT {
+            hdr: NMHDR {
+                hwndFrom: app.list,
+                idFrom: 230,
+                code: LVN_ODCACHEHINT,
+            },
+            iFrom: 1,
+            iTo: 1,
+        };
+        app.files_notify(&hint.hdr, LPARAM((&raw const hint) as isize));
+        let visible = app.visible_range();
+        send(app.list, LVM_ENSUREVISIBLE, 39, 0);
+        let scrolled = app.visible_range();
         DESKTOP.set(None);
         DestroyWindow(hwnd)?;
         assert_eq!(icons.len(), 5);
+        assert_eq!(visible.0, 0);
+        assert!((6..40).contains(&visible.1), "visible range {visible:?}");
+        assert!(
+            scrolled.0 > 0 && scrolled.1 >= 40,
+            "scrolled range {scrolled:?}"
+        );
     }
     Ok(())
 }
@@ -379,10 +402,22 @@ impl Desktop {
         )
     }
     pub(super) fn visible_range(&self) -> (usize, usize) {
-        if self.images.size.get() > 18
-            && let Some((start, end)) = self.view_hint.get()
-        {
-            return (start, end.max(start + 1).min(start + 192));
+        if self.images.size.get() > 18 {
+            // In icon view the top index is always zero and cache hints may cover
+            // just one repainted item. Use the actual grid, including partial rows.
+            let mut client = RECT::default();
+            let mut origin = POINT::default();
+            // SAFETY: The list belongs to this thread and both outputs live through the calls.
+            let _ = unsafe { GetClientRect(self.list, &mut client) };
+            send(self.list, LVM_GETORIGIN, 0, (&raw mut origin) as isize);
+            let spacing = send(self.list, LVM_GETITEMSPACING, 0, 0) as u32;
+            let width = (spacing & 0xffff).max(1) as usize;
+            let height = (spacing >> 16).max(1) as usize;
+            let columns = (client.right as usize / width).max(1);
+            let offset = origin.y.max(0) as usize;
+            let first = offset / height * columns;
+            let end = (offset + client.bottom as usize).div_ceil(height) * columns;
+            return (first, end.max(first + 1));
         }
         let top = send(self.list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
         (
