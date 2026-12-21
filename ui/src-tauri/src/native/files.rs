@@ -167,6 +167,40 @@ impl Columns {
     }
 }
 
+pub(super) struct TreeBranch {
+    place: Location,
+    first: usize,
+    names: Vec<String>,
+}
+
+impl TreeBranch {
+    fn refresh_references(
+        &self,
+        nodes: &mut [menus::TreeNode],
+        meta: &DirectoryPage,
+        rows: &[stashfinder_core::index::SearchRow],
+    ) -> bool {
+        // A branch's children are appended together in the UI thread's load callback.
+        let children = &mut nodes[self.first..self.first + self.names.len()];
+        if children.len() != rows.len() {
+            return false;
+        }
+        for ((child, name), row) in children.iter_mut().zip(&self.names).zip(rows) {
+            let Some(reference) = &mut child.reference else {
+                return false;
+            };
+            if reference.generation != meta.generation
+                || reference.entry != row.entry
+                || *name != row.name
+            {
+                return false;
+            }
+            reference.revision.clone_from(&meta.revision);
+        }
+        true
+    }
+}
+
 impl Desktop {
     pub(super) fn rebuild_tabs(&self) {
         self.sync_tab_strip();
@@ -1975,37 +2009,61 @@ impl Desktop {
             item = child;
         }
     }
+    fn tree_roots(&self) -> Vec<Volume> {
+        self.snapshot
+            .borrow()
+            .assets
+            .iter()
+            .filter(|a| matches!(a.registration.state.as_str(), "ready" | "historical"))
+            .map(Volume::from)
+            .collect()
+    }
     fn rebuild_tree(&self) {
         self.tree_group.set(self.tree_group.get().wrapping_add(1));
         send(self.tree, TVM_DELETEITEM, 0, TVI_ROOT.0);
         self.tree_locations.borrow_mut().clear();
+        self.tree_branches.borrow_mut().clear();
         self.tree_pending.borrow_mut().clear();
         self.tree_reveal_wait.set(None);
         let browse = matches!(self.tabs.borrow().active().pane, Page::Browse(_));
         if !browse {
             return;
         }
-        let locations = self
-            .snapshot
-            .borrow()
-            .assets
-            .iter()
-            .filter(|a| matches!(a.registration.state.as_str(), "ready" | "historical"))
-            .map(|a| Location {
-                volume: Volume::from(a),
-                parent: None,
-            })
-            .collect::<Vec<_>>();
-        for location in locations {
-            self.add_tree(TVI_ROOT, &location.volume.name.clone(), location, None);
+        for volume in self.tree_roots() {
+            self.add_tree(
+                TVI_ROOT,
+                &volume.name.clone(),
+                Location {
+                    volume,
+                    parent: None,
+                },
+                None,
+            );
         }
         self.sync_tree_location();
     }
     pub(super) fn rebuild_tree_on_refresh(&self) {
+        self.update_preview();
+        let same_roots = self
+            .tree_locations
+            .borrow()
+            .iter()
+            .filter(|node| node.place.parent.is_none())
+            .map(|node| &node.place.volume)
+            .eq(self.tree_roots().iter());
+        if same_roots {
+            // Keep the visible tree intact while checking already loaded branches.
+            for (&item, branch) in self.tree_branches.borrow().iter() {
+                self.load_tree_branch(item, branch.place.clone());
+            }
+            return;
+        }
+        self.replace_tree();
+    }
+    fn replace_tree(&self) {
         let changing = self.changing.replace(true);
         self.rebuild_tree();
         self.changing.set(changing);
-        self.update_preview();
     }
     fn add_tree(
         &self,
@@ -2117,6 +2175,27 @@ impl Desktop {
             }
             match result {
                 Ok((meta, rows)) => {
+                    let refreshed = app.tree_branches.borrow().get(&item).map(|branch| {
+                        branch.refresh_references(
+                            &mut app.tree_locations.borrow_mut(),
+                            &meta,
+                            &rows,
+                        )
+                    });
+                    if let Some(unchanged) = refreshed {
+                        if !unchanged {
+                            app.replace_tree();
+                        }
+                        return;
+                    }
+                    app.tree_branches.borrow_mut().insert(
+                        item,
+                        TreeBranch {
+                            place: place.clone(),
+                            first: app.tree_locations.borrow().len(),
+                            names: rows.iter().map(|r| r.name.clone()).collect(),
+                        },
+                    );
                     let has_children = !rows.is_empty();
                     for row in rows {
                         app.add_tree(
@@ -2569,6 +2648,49 @@ pub(super) fn set_row_state(list: HWND, index: usize, select: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_refresh_reuses_only_unchanged_children_and_updates_menu_references() {
+        let mut page: DirectoryPage = serde_json::from_value(serde_json::json!({
+            "filesystem_id": "fs", "generation": "1", "revision": "8",
+            "total": 1, "location": [0], "ancestors": [], "partial": false, "needs_validation": false,
+            "entries": [{"entry": [2], "object": [1], "parent": [0], "name": "A", "path": "A",
+                         "kind": "folder", "attributes": 16}]
+        })).unwrap();
+        let branch = TreeBranch {
+            place: Location {
+                volume: Volume {
+                    id: "p".into(),
+                    filesystem: "fs".into(),
+                    name: "C".into(),
+                },
+                parent: None,
+            },
+            first: 0,
+            names: vec!["A".into()],
+        };
+        let mut nodes = [menus::TreeNode {
+            place: Location {
+                parent: Some(vec![2]),
+                ..branch.place.clone()
+            },
+            reference: Some(stashfinder_core::file_operations::EntryRef {
+                partition_id: "p".into(),
+                filesystem_id: "fs".into(),
+                generation: "1".into(),
+                revision: "7".into(),
+                entry: vec![2],
+            }),
+        }];
+        assert!(branch.refresh_references(&mut nodes, &page, &page.entries));
+        assert_eq!(nodes[0].reference.as_ref().unwrap().revision, "8");
+        assert!(!branch.refresh_references(&mut nodes, &page, &[]));
+        page.entries[0].name = "B".into();
+        assert!(!branch.refresh_references(&mut nodes, &page, &page.entries));
+        page.entries[0].name = "A".into();
+        page.entries[0].entry = vec![3];
+        assert!(!branch.refresh_references(&mut nodes, &page, &page.entries));
+    }
 
     #[test]
     fn paging_retains_the_offscreen_selection_but_releases_it_after_deselection() {

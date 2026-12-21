@@ -313,6 +313,32 @@ fn visible_type_icons() -> Result<()> {
         app.activate(1);
         let after_switch = scroll_y();
         let selected = app.single();
+        app.snapshot
+            .borrow_mut()
+            .assets
+            .push(serde_json::from_value(serde_json::json!({
+                "registration": {
+                    "disk_id": "disk", "partition_id": "p", "filesystem_id": "fs",
+                    "name": "C", "revision": 1, "state": "ready",
+                    "observation": { "candidate_id": "disk", "mounts": [],
+                        "identity": { "layout": { "kind": "unknown" } } }
+                },
+                "connection": "online", "mounts": []
+            }))?);
+        app.tabs
+            .borrow_mut()
+            .add(Page::Browse(Box::default()), &prefs);
+        app.present(true);
+        let root = send(app.tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0);
+        app.changing.set(true);
+        send(app.tree, TVM_SELECTITEM, TVGN_CARET as usize, root);
+        app.changing.set(false);
+        app.snapshot.borrow_mut().version += 1;
+        app.rebuild_tree_on_refresh();
+        let caret = send(app.tree, TVM_GETNEXTITEM, TVGN_CARET as usize, 0);
+        app.snapshot.borrow_mut().assets.clear();
+        app.rebuild_tree_on_refresh();
+        let removed = send(app.tree, TVM_GETCOUNT, 0, 0);
         app.set_images(0);
         DESKTOP.set(None);
         DestroyWindow(hwnd)?;
@@ -333,6 +359,9 @@ fn visible_type_icons() -> Result<()> {
             after_switch, before_switch,
             "lost grid position on tab switch"
         );
+        assert_ne!(root, 0);
+        assert_eq!(caret, root, "asset polling replaced the unchanged tree");
+        assert_eq!(removed, 0, "removed partition still in tree");
         assert_eq!(visible.0, 0);
         assert!((6..40).contains(&visible.1), "visible range {visible:?}");
         assert!(

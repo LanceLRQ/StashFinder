@@ -12,7 +12,7 @@ pub(super) type TabId = u64;
 pub(super) type Rows<T> = BTreeMap<usize, T>;
 pub(super) type TreeKey = (String, Option<Vec<u8>>);
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Volume {
     pub id: String,
     pub filesystem: String,
