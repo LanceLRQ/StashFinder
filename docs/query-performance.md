@@ -2,6 +2,26 @@
 
 简体中文 | [English](query-performance.en.md)
 
+## 2026-12-21 同机对照
+
+Windows x64，Ryzen 7 3700X，约 64 GiB RAM，Release。对照版本为 `53a7286`。两次测试使用相同的 12 个合成分区、完整结果和首批 100 条记录。单命中 P95 来自 20 轮，千万条重查询每项只测一轮。
+
+| 测项 | 优化前 | 优化后 |
+|---|---:|---:|
+| 百万条单命中 P95 | 83.9 ms | 25.0 ms |
+| 千万条单命中 P95 | 845.9 ms | 234.7 ms |
+| 千万条 `file` 匹配与全局排序 | 10.84 s | 3.73 s |
+| 千万条 `dupesize:` | 19.72 s | 6.48 s |
+| 千万条 `dupe:name;size` | 18.89 s | 6.47 s |
+| 千万条正则单命中 | 3.28 s | 1.18 s |
+| 千万条缓存构造后进程私有提交 | 2.17 GiB | 1.85 GiB |
+
+名称转成小写后不变的条目只保存一份名称。旧启动缓存会从 SQLite 重建。大查询最多用 4 个线程匹配和归并排序，查重在原结果向量中保留有效组。所有轮次核对命中数。千万条查询在 150 ms 发出取消信号，约 153 ms 返回。
+
+以上为热缓存测量。内存数字只对应构造完成时的基准进程。完整服务、并发快照、冷启动、实盘扫描和窗口响应需要单独测量。
+
+## 2026-11-05 历史基线
+
 2026-11-05，Windows 开发虚拟机、约 8 GiB RAM、Rust 1.94 Release。使用生产查询匹配器、完整结果排序、查重、分页和取消代码；没有截取前 200 条来缩短计算。以下是实测，不是性能承诺。
 
 ## 数据与方法
@@ -40,6 +60,8 @@
 cargo build -p stashfinder-store --bin query-baseline --features query-bench --release --locked
 .\target\release\query-baseline.exe 1000000
 .\target\release\query-baseline.exe 10000000
+cargo test --locked --release -p stashfinder-store --features query-bench --test query
+cargo test --locked --release -p stashfinder-service --features query-bench --lib ordinary_query_finishes -- --nocapture
 ```
 
 输出逐行 JSON，含全部耗时样本、计数、内存和取消结果。基准不创建目录库或修改源盘。`query-bench` 仅显式启用，日常应用不包含合成缓存生成入口。
