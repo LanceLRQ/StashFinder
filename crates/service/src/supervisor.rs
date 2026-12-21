@@ -73,6 +73,7 @@ struct Shared {
     schedule: Mutex<Schedule>,
     pub states: Arc<Mutex<HashMap<String, IndexStatus>>>,
     pub caches: Cache,
+    publications: tokio::sync::watch::Sender<u64>,
     startup: Arc<Startup>,
     active: Mutex<HashMap<String, Running>>,
     stop: AtomicBool,
@@ -215,6 +216,7 @@ impl Runner {
             schedule: Mutex::default(),
             states: Arc::new(Mutex::new(HashMap::new())),
             caches: Arc::new(Mutex::new(HashMap::new())),
+            publications: tokio::sync::watch::channel(0).0,
             startup: Arc::new(Startup::default()),
             active: Mutex::default(),
             stop: AtomicBool::new(false),
@@ -238,6 +240,14 @@ impl Runner {
     }
     pub fn ready(&self) -> bool {
         self.shared.ready.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_for_index_change(&self, after: Option<u64>) -> u64 {
+        let mut published = self.shared.publications.subscribe();
+        if Some(*published.borrow_and_update()) == after {
+            let _ = tokio::time::timeout(Duration::from_millis(1500), published.changed()).await;
+        }
+        *published.borrow()
     }
     pub fn directory(
         &self,
@@ -775,6 +785,7 @@ impl Shared {
     }
 
     fn install_index(&self, partition: &str, status: IndexStatus, index: Option<SearchIndex>) {
+        let published = index.is_some();
         if let Some(index) = index {
             self.caches
                 .lock()
@@ -785,6 +796,9 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(partition.into(), status);
+        if published {
+            self.publications.send_modify(|version| *version += 1);
+        }
     }
 }
 

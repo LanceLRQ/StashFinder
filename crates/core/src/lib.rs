@@ -9,7 +9,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 pub const PAGE_BUDGET: usize = 16 * 1024;
 // One scan result can contain three UTF-16 path IDs encoded as JSON byte arrays.
 // Keep ordinary pages small, but allow a single long record and its directory context.
@@ -73,6 +73,9 @@ pub enum Action {
     TaskOverview {
         version: Option<String>,
         offset: usize,
+    },
+    WaitForIndexChange {
+        after: Option<u64>,
     },
     AutoUpdate {
         enabled: bool,
@@ -161,6 +164,7 @@ pub enum Response {
     SearchPage(Box<index::SearchPage>),
     Tasks(Box<tasks::TaskPage>),
     TaskOverview(Box<tasks::TaskOverviewPage>),
+    IndexVersion(u64),
     SelectionStarted(u64),
     SelectionCount(usize),
     SelectionPage(Box<file_operations::SelectionPage>),

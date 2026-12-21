@@ -143,6 +143,8 @@ struct Desktop {
     task_partition: RefCell<Option<String>>,
     automatic: Cell<Option<bool>>,
     tasks_pending: Cell<bool>,
+    index_watch_pending: Cell<bool>,
+    index_version: Cell<Option<u64>>,
     preferences: RefCell<Preferences>,
     config_path: RefCell<PathBuf>,
     session: RefCell<Option<runtime::Session>>,
@@ -660,6 +662,8 @@ impl Desktop {
             task_partition: RefCell::new(None),
             automatic: Cell::new(None),
             tasks_pending: Cell::new(false),
+            index_watch_pending: Cell::new(false),
+            index_version: Cell::new(None),
             preferences: RefCell::new(preferences),
             empty_text,
             retry_page,
@@ -1295,6 +1299,7 @@ impl Desktop {
 
     fn tick(&self) {
         self.files_tick();
+        self.watch_indexes();
         self.images_tick();
         if self.preview_due.replace(false) {
             self.update_preview();

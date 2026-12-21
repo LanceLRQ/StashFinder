@@ -920,6 +920,35 @@ impl Desktop {
                 .iter()
                 .any(|t| t.partition_id == task.partition_id && task_group(t) == 1)
     }
+    pub(super) fn watch_indexes(&self) {
+        if self.tasks_pending.get()
+            || self.automatic.get().is_none()
+            || runtime::deferred()
+            || !matches!(
+                self.tabs.borrow().active().pane,
+                Page::Browse(_) | Page::Search(_)
+            )
+            || self.index_watch_pending.replace(true)
+        {
+            return;
+        }
+        let after = self.index_version.get();
+        self.spawn(
+            runtime::request(Action::WaitForIndexChange { after }),
+            move |app, result| {
+                app.index_watch_pending.set(false);
+                // If a snapshot is already in flight, keep the old version and retry next tick.
+                if let Ok(Response::IndexVersion(version)) = result
+                    && Some(version) != after
+                    && !app.tasks_pending.get()
+                {
+                    app.index_version.set(Some(version));
+                    app.refresh_tasks();
+                }
+            },
+        );
+    }
+
     pub(super) fn refresh_tasks(&self) {
         if self.tasks_pending.replace(true) {
             return;
@@ -939,6 +968,9 @@ impl Desktop {
                     if indexes_changed {
                         app.mark_changed_indexes(&data.partitions);
                         *app.task_indexes.borrow_mut() = data.partitions;
+                        if app.tabs.borrow().active().index_dirty {
+                            app.files_tick();
+                        }
                     }
                     if tasks_changed {
                         *app.tasks.borrow_mut() = data.rows;

@@ -448,6 +448,35 @@ fn shutdown_during_detection_leaves_sync_for_the_next_start() {
     assert!(db.has_object(generation, &20u64.to_le_bytes()).unwrap());
 }
 
+#[tokio::test]
+async fn automatic_sync_reuses_the_source_and_notifies_after_publication() {
+    use stashfinder_store::{tasks::Tasks, volume::Volume};
+    let (dir, snapshot, path, generation, failed) = failed_incremental_fixture(1);
+    let mut tasks = Tasks::open(dir.path()).unwrap();
+    tasks.set_state(&failed, "completed", None).unwrap();
+    tasks.set_enabled(true).unwrap();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let count = opens.clone();
+    let worker = Runner::start_with_source(dir.path().into(), move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(Disk(
+            Arc::default(),
+            Arc::new(AtomicBool::new(true)),
+            0..=200,
+            None,
+        )))
+    });
+    wait_until(|| worker.ready());
+    let db = Volume::open(&path).unwrap();
+    let before = worker.wait_for_index_change(None).await;
+    worker.observe(snapshot);
+    let published = worker.wait_for_index_change(Some(before)).await;
+    assert_ne!(published, before);
+    assert_eq!(db.cursor(generation).unwrap().unwrap().next, 200);
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    assert_eq!(worker.wait_for_index_change(Some(before)).await, published);
+}
+
 #[test]
 fn retry_incremental_with_a_valid_cursor_keeps_the_active_generation() {
     let (dir, snapshot, path, generation, failed) = failed_incremental_fixture(1);

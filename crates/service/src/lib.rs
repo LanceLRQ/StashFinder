@@ -69,15 +69,15 @@ pub async fn serve_runtime(
     let Services { assets, indexes } = services;
     let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(2));
     let mut refreshed = std::time::Instant::now();
-    let mut searches = FuturesUnordered::new();
+    let mut waiters = FuturesUnordered::new();
     let mut thumbnail_job = None;
     let mut thumbnail_id = 0_u64;
     loop {
         let result = tokio::select! {
             _ = stop.changed() => return Ok(()),
-            Some(result) = searches.next(), if !searches.is_empty() => {
+            Some(result) = waiters.next(), if !waiters.is_empty() => {
                 if !matches!(result, Ok(Ok(()))) {
-                    eprintln!("search response rejected or timed out: {result:?}");
+                    eprintln!("async response rejected or timed out: {result:?}");
                 }
                 continue;
             },
@@ -115,31 +115,40 @@ pub async fn serve_runtime(
             }
         };
         let request_id = request.id;
-        if let Action::SearchBatch {
-            id,
-            offset,
-            limit,
-            wait_ms: Some(wait),
-        } = request.action
-            && wait > 0
-            && validate_request(&request).is_ok()
+        if matches!(
+            request.action,
+            Action::SearchBatch {
+                wait_ms: Some(1..),
+                ..
+            } | Action::WaitForIndexChange { .. }
+        ) && validate_request(&request).is_ok()
             && let Some(indexes) = indexes
             && assets.is_some()
         {
-            const MAX_SEARCH_WAITERS: usize = 64;
-            if searches.len() < MAX_SEARCH_WAITERS {
-                searches.push(timeout_at(deadline, async move {
-                    let wait = Duration::from_millis(wait.min(1000));
-                    let body = indexes
-                        .wait_batch(id, offset, limit, wait)
-                        .await
-                        .map(|page| Response::SearchPage(Box::new(page)))
-                        .unwrap_or_else(|error| Response::Error(format!("{error:#}")));
+            const MAX_WAITERS: usize = 64;
+            if waiters.len() < MAX_WAITERS {
+                waiters.push(timeout_at(deadline, async move {
+                    let body = match request.action {
+                        Action::WaitForIndexChange { after } => Response::IndexVersion(
+                            indexes.runner.wait_for_index_change(after).await,
+                        ),
+                        Action::SearchBatch {
+                            id,
+                            offset,
+                            limit,
+                            wait_ms: Some(wait),
+                        } => indexes
+                            .wait_batch(id, offset, limit, Duration::from_millis(wait.min(1000)))
+                            .await
+                            .map(|page| Response::SearchPage(Box::new(page)))
+                            .unwrap_or_else(|error| Response::Error(format!("{error:#}"))),
+                        _ => unreachable!(),
+                    };
                     send_reply(&mut client, request_id, body).await
                 }));
                 continue;
             }
-            let body = Response::Error("等待搜索结果的请求过多，请稍后重试".into());
+            let body = Response::Error("等待后台响应的请求过多，请稍后重试".into());
             let _ = timeout_at(deadline, send_reply(&mut client, request_id, body)).await;
             continue;
         }
@@ -415,6 +424,19 @@ mod tests {
             },
         );
         let client = async {
+            let mut watching = ClientOptions::new().open(&name).unwrap();
+            let watch = Request {
+                version: PROTOCOL_VERSION,
+                id: 2,
+                action: Action::WaitForIndexChange { after: Some(0) },
+            };
+            write_frame(&mut watching, &serde_json::to_vec(&watch).unwrap())
+                .await
+                .unwrap();
+            timeout(Duration::from_millis(500), status(&name))
+                .await
+                .unwrap()
+                .unwrap();
             let mut waiting = ClientOptions::new().open(&name).unwrap();
             let wait = Request {
                 version: PROTOCOL_VERSION,
@@ -437,6 +459,11 @@ mod tests {
                 let reply: Reply =
                     serde_json::from_slice(&read_frame(&mut waiting).await.unwrap()).unwrap();
                 assert!(matches!(reply.body, Response::Error(_)));
+                assert!(
+                    timeout(Duration::from_millis(50), read_frame(&mut watching))
+                        .await
+                        .is_err()
+                );
             })
             .await
             .unwrap();
