@@ -158,6 +158,17 @@ fn filtered_task_group(task: &Task, partition: Option<&str>) -> Option<usize> {
         .then_some(group)
 }
 
+pub(super) fn status_sync_count(tasks: &[Task], now: u64) -> usize {
+    tasks
+        .iter()
+        .filter(|task| {
+            task.state == "running"
+                && task.kind == "sync"
+                && (!task.automatic || now.saturating_sub(task.updated) >= 3)
+        })
+        .count()
+}
+
 fn task_counts(tasks: &[Task], partition: Option<&str>) -> [usize; 4] {
     let mut counts = [0; 4];
     for group in tasks
@@ -962,6 +973,12 @@ impl Desktop {
                         app.automatic.replace(Some(data.automatic)) != Some(data.automatic);
                     let indexes_changed = *app.task_indexes.borrow() != data.partitions;
                     let tasks_changed = *app.tasks.borrow() != data.rows;
+                    if tasks_changed {
+                        *app.tasks.borrow_mut() = data.rows;
+                    }
+                    if tasks_changed || app.has_active_tasks() {
+                        app.refresh_status_right();
+                    }
                     if !auto_changed && !indexes_changed && !tasks_changed {
                         return;
                     }
@@ -971,10 +988,6 @@ impl Desktop {
                         if app.tabs.borrow().active().index_dirty {
                             app.files_tick();
                         }
-                    }
-                    if tasks_changed {
-                        *app.tasks.borrow_mut() = data.rows;
-                        app.refresh_status_right();
                     }
                     if tasks_open {
                         app.present_tasks();
@@ -1583,6 +1596,23 @@ mod tests {
             assert_eq!(badge.0, label);
             assert!(badge.1 == tone);
         }
+    }
+
+    #[test]
+    fn status_bar_only_shows_manual_or_long_running_syncs() {
+        let mut automatic = task("a", "running", true);
+        automatic.kind = "sync".into();
+        automatic.updated = 100;
+        let mut manual = task("b", "running", false);
+        manual.kind = "sync".into();
+        manual.updated = 100;
+        let mut tasks = [automatic, manual, task("c", "running", false)];
+        assert_eq!(status_sync_count(&tasks, 100), 1);
+        assert_eq!(status_sync_count(&tasks, 102), 1);
+        assert_eq!(status_sync_count(&tasks, 103), 2);
+        tasks[0].state = "completed".into();
+        tasks[1].state = "failed".into();
+        assert_eq!(status_sync_count(&tasks, 104), 0);
     }
 
     #[test]

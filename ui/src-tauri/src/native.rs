@@ -1733,14 +1733,13 @@ impl Desktop {
     }
 
     pub(super) fn refresh_status_right(&self) {
+        if !self.images.batch_line.borrow().is_empty() {
+            return;
+        }
         let snapshot = self.snapshot.borrow();
         let count = snapshot.assets.len();
-        let syncing = self
-            .tasks
-            .borrow()
-            .iter()
-            .filter(|task| task.state == "running" && task.kind == "sync")
-            .count();
+        let syncing =
+            library::status_sync_count(&self.tasks.borrow(), stashfinder_core::assets::now());
         let summary = if runtime::deferred()
             || count == 0 && (snapshot.error.is_some() || snapshot.busy || snapshot.version == 0)
         {

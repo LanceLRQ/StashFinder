@@ -43,7 +43,7 @@ pub(super) struct Images {
     preview_identity: RefCell<Option<PreviewIdentity>>,
     preview_request: RefCell<Option<String>>,
     sequence: Cell<u64>,
-    batch_line: RefCell<String>,
+    pub(super) batch_line: RefCell<String>,
 }
 impl Drop for Images {
     fn drop(&mut self) {
