@@ -27,7 +27,7 @@ fn synthetic_range(start: usize, count: usize) -> Source {
                 row: CachedRow {
                     entry: (i as u64).to_le_bytes().to_vec().into_boxed_slice(),
                     object: (i as u64).to_le_bytes().to_vec().into_boxed_slice(),
-                    folded: name.to_lowercase().into_boxed_str(),
+                    folded: super::folded_name(&name),
                     name: name.into_boxed_str(),
                     kind: CachedKind::File,
                     attributes: 0,
@@ -255,18 +255,18 @@ impl ResultSet {
                     ),
                     SortField::Group => a.group.cmp(&b.group),
                     SortField::Extension => extension(if ra.kind == CachedKind::File {
-                        &ra.folded
+                        ra.name_key(false)
                     } else {
                         ""
                     })
                     .cmp(extension(if rb.kind == CachedKind::File {
-                        &rb.folded
+                        rb.name_key(false)
                     } else {
                         ""
                     })),
                     SortField::Type => ra.kind.cmp(&rb.kind).reverse().then_with(|| {
                         if ra.kind == CachedKind::File {
-                            extension(&ra.folded).cmp(extension(&rb.folded))
+                            extension(ra.name_key(false)).cmp(extension(rb.name_key(false)))
                         } else {
                             Cmp::Equal
                         }

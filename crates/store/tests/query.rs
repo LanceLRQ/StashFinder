@@ -63,6 +63,38 @@ fn source(name: &str, files: &[(&str, Option<u64>, u8)]) -> Source {
     }
 }
 #[test]
+fn folded_and_original_names_keep_unicode_case_and_extension_order() {
+    let disk = source(
+        "mixed",
+        &[
+            ("资料.Ä", Some(1), 1),
+            ("资料.ä", Some(2), 2),
+            ("abc.txt", Some(3), 3),
+        ],
+    );
+    for (case_sensitive, expected) in [(true, 1), (false, 2)] {
+        let options = QueryOptions {
+            case_sensitive,
+            sort: SortField::Extension,
+            ..Default::default()
+        };
+        let query = Query::compile("资料.ä", false, &options).unwrap();
+        let results = ResultSet::run(
+            vec![disk.clone()],
+            &query,
+            &options,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(results.len(), expected);
+        assert_eq!(
+            results.page(0, 3).unwrap().last().unwrap().file.name,
+            "资料.ä"
+        );
+    }
+}
+
+#[test]
 fn result_visual_references_keep_the_query_snapshot_revision() {
     let options = QueryOptions::default();
     let query = Query::compile("image", false, &options).unwrap();

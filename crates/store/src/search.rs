@@ -62,7 +62,7 @@ struct CachedRow {
     #[serde(with = "serde_bytes")]
     object: Box<[u8]>,
     name: Box<str>,
-    folded: Box<str>,
+    folded: Option<Box<str>>,
     kind: CachedKind,
     size: Option<u64>,
     created: Option<u64>,
@@ -82,6 +82,10 @@ impl CachedKind {
         }
     }
 }
+fn folded_name(name: &str) -> Option<Box<str>> {
+    let folded = name.to_lowercase();
+    (folded != name).then(|| folded.into_boxed_str())
+}
 impl CachedRow {
     fn record<'a>(
         &'a self,
@@ -91,7 +95,7 @@ impl CachedRow {
         stashfinder_core::search::Record {
             analysed_video: None,
             name: &self.name,
-            folded_name: &self.folded,
+            folded_name: self.name_key(false),
             parent,
             folded_parent,
             kind: self.kind.as_str(),
@@ -101,7 +105,11 @@ impl CachedRow {
         }
     }
     fn name_key(&self, case: bool) -> &str {
-        if case { &self.name } else { &self.folded }
+        if case {
+            &self.name
+        } else {
+            self.folded.as_deref().unwrap_or(&self.name)
+        }
     }
     fn materialize(&self, parent: &[u8], prefix: &str) -> SearchRow {
         SearchRow {
@@ -302,7 +310,7 @@ impl SearchIndex {
                 row: CachedRow {
                     entry: id.into(),
                     object: object_id.into(),
-                    folded: name.to_lowercase().into_boxed_str(),
+                    folded: folded_name(&name),
                     name: name.into_boxed_str(),
                     kind: if object.folder {
                         CachedKind::Folder
@@ -408,6 +416,12 @@ impl SearchIndex {
         }
         Ok(Matches { rows, more: false })
     }
+}
+
+#[test]
+fn lowercase_names_do_not_require_a_second_allocation() {
+    assert_eq!(folded_name("中文-abc.txt"), None);
+    assert_eq!(folded_name("中文-AbC.TXT").as_deref(), Some("中文-abc.txt"));
 }
 
 pub(crate) fn extension(name: &str) -> &str {
