@@ -942,6 +942,7 @@ impl Desktop {
                     }
                     if tasks_changed {
                         *app.tasks.borrow_mut() = data.rows;
+                        app.refresh_status_right();
                     }
                     if tasks_open {
                         app.present_tasks();

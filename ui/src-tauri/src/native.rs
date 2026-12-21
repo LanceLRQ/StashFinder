@@ -1730,12 +1730,20 @@ impl Desktop {
     pub(super) fn refresh_status_right(&self) {
         let snapshot = self.snapshot.borrow();
         let count = snapshot.assets.len();
+        let syncing = self
+            .tasks
+            .borrow()
+            .iter()
+            .filter(|task| task.state == "running" && task.kind == "sync")
+            .count();
         let summary = if runtime::deferred()
             || count == 0 && (snapshot.error.is_some() || snapshot.busy || snapshot.version == 0)
         {
             "登记数量未知".into()
         } else if count == 0 {
             "尚未登记分区".into()
+        } else if syncing > 0 {
+            format!("{syncing} 个分区同步中")
         } else {
             format!("已登记 {count} 个分区")
         };

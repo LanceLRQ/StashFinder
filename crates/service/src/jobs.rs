@@ -130,11 +130,12 @@ impl Indexes {
                         })();
                         let source = index.and_then(|index| {
                             let Some(index) = index else { return Ok(None) };
-                            let needs_validation = states
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get(partition)
-                                .is_some_and(|s| s.phase != "ready");
+                            let needs_validation = index.needs_validation
+                                || states
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(partition)
+                                    .is_some_and(|s| s.phase != "ready" && !index.is_live_sync(s));
                             let video_results = if job.options.video_extensions.is_empty() {
                                 Default::default()
                             } else {

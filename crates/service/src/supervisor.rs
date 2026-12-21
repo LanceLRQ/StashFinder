@@ -250,7 +250,27 @@ impl Runner {
                 && matches!(row.state.as_str(), "ready" | "historical"),
             "目录所属文件系统已变化或登记未完成"
         );
-        stashfinder_store::browse::read(&catalog.volume_path(&row.filesystem_id)?, request)
+        let status = self
+            .shared
+            .states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&request.partition_id)
+            .cloned();
+        let syncing_generation = status.and_then(|status| {
+            self.shared
+                .caches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&request.partition_id)
+                .filter(|index| index.is_live_sync(&status))
+                .map(|index| index.generation)
+        });
+        stashfinder_store::browse::read_with_sync(
+            &catalog.volume_path(&row.filesystem_id)?,
+            request,
+            syncing_generation,
+        )
     }
     pub fn video_analysis(
         &self,
@@ -485,7 +505,10 @@ impl Runner {
                     PartitionIndex {
                         partition_id: id.clone(),
                         paused: false,
-                        index_version: Some(format!("{}:{}", index.generation, index.revision)),
+                        index_version: Some(format!(
+                            "{}:{}:{}",
+                            index.generation, index.revision, index.needs_validation
+                        )),
                         indexed_at: index.indexed_at,
                         full_at: None,
                         incremental_at: None,

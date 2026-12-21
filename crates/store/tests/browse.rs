@@ -244,6 +244,55 @@ fn fixture(path: &std::path::Path) -> Volume {
     db
 }
 #[test]
+fn only_live_sync_of_a_healthy_snapshot_can_skip_validation() {
+    use stashfinder_core::index::IndexStatus;
+    use stashfinder_store::search::SearchIndex;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v.sqlite");
+    let mut db = fixture(&path);
+    let cached = SearchIndex::load(&db).unwrap().unwrap();
+    let g = cached.generation;
+    let mut status = IndexStatus {
+        phase: "syncing".into(),
+        ..db.index_status().unwrap()
+    };
+    assert!(cached.is_live_sync(&status));
+    status.active_generation = Some(g + 1);
+    assert!(!cached.is_live_sync(&status));
+    status.active_generation = Some(g);
+    db.apply_incremental(
+        g,
+        Changes {
+            objects: &[],
+            entries: &[],
+            pending: &[],
+            removed: &[],
+            cursor: Some(&Cursor {
+                journal: vec![1],
+                next: 2,
+            }),
+            replace_links: true,
+        },
+    )
+    .unwrap();
+    assert!(browse::read(&path, &request()).unwrap().needs_validation);
+    assert!(
+        !browse::read_with_sync(&path, &request(), Some(g))
+            .unwrap()
+            .needs_validation
+    );
+    let interrupted = SearchIndex::load(&db).unwrap().unwrap();
+    assert!(!interrupted.is_live_sync(&status));
+    db.mark_stale(g, "read failed", false).unwrap();
+    assert!(!cached.is_live_sync(&db.index_status().unwrap()));
+    assert!(
+        browse::read_with_sync(&path, &request(), Some(g))
+            .unwrap()
+            .needs_validation
+    );
+}
+
+#[test]
 fn reads_direct_children_and_preserves_link_identity_without_source_io() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v.sqlite");

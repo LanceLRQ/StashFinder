@@ -134,6 +134,14 @@ impl CachedRow {
 type PathConsumer<'a> = dyn FnMut(&[u8], &[u8], Option<&[u8]>, String) -> Result<()> + 'a;
 
 impl SearchIndex {
+    pub fn is_live_sync(&self, status: &stashfinder_core::index::IndexStatus) -> bool {
+        status.phase == "syncing"
+            && status.active_generation == Some(self.generation)
+            && status.generation == status.active_generation
+            && !self.partial
+            && !self.needs_validation
+    }
+
     pub fn load(volume: &Volume) -> Result<Option<Self>> {
         Self::load_cancelled(volume, &AtomicBool::new(false))
     }

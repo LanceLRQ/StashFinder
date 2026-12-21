@@ -61,6 +61,14 @@ pub(crate) fn filter_clause(db: &Connection, rule: Option<&FileFilter>) -> Resul
 
 /// Read only the local catalog. One SQLite snapshot covers the version, ancestors and children.
 pub fn read(path: &Path, request: &DirectoryRequest) -> Result<DirectoryPage> {
+    read_with_sync(path, request, None)
+}
+
+pub fn read_with_sync(
+    path: &Path,
+    request: &DirectoryRequest,
+    syncing_generation: Option<i64>,
+) -> Result<DirectoryPage> {
     ensure!(
         request.generation.is_some() == request.revision.is_some(),
         "目录分页版本不完整"
@@ -187,7 +195,8 @@ pub fn read(path: &Path, request: &DirectoryRequest) -> Result<DirectoryPage> {
         next: None,
         partial: active.is_none(),
         indexed_at: completed.map(u64::try_from).transpose()?,
-        needs_validation: phase != "ready" || latest != Some(generation),
+        needs_validation: latest != Some(generation)
+            || !(phase == "ready" || phase == "syncing" && syncing_generation == Some(generation)),
     };
     let mut bytes = if page.ancestors.iter().map(|a| a.entry.len()).sum::<usize>() >= PAGE_BUDGET {
         PAGE_BUDGET
