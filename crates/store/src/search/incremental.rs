@@ -6,13 +6,14 @@ use crate::volume::{Entry, Object};
 use anyhow::Result;
 use rusqlite::{Connection, params};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Index,
     sync::Arc,
 };
 
 // A result position encodes the page and slot within its immutable snapshot.
 const PAGE: usize = 256;
+pub(super) const MAX_CHANGES: usize = 4096;
 pub(super) struct EntryPages(Vec<Arc<Vec<CachedEntry>>>);
 
 impl Index<usize> for EntryPages {
@@ -94,12 +95,19 @@ impl EntryPages {
     }
 }
 
+struct DirectoryLink {
+    object: Vec<u8>,
+    parent: Option<Vec<u8>>,
+    name: Vec<u8>,
+}
+
 #[derive(Default)]
 pub(crate) struct FileChanges {
     generation: i64,
     batches: i64,
     objects: HashSet<Vec<u8>>,
     previous: Vec<Vec<u8>>,
+    directories: HashMap<Vec<u8>, DirectoryLink>,
 }
 
 impl Volume {
@@ -118,25 +126,63 @@ impl FileChanges {
         entries: &[Entry],
         removed: &[Vec<u8>],
     ) -> Result<bool> {
-        if self.batches > 0 && self.generation != generation
-            || objects.iter().any(|object| object.kind != "file")
-        {
+        if self.batches > 0 && self.generation != generation {
             return Ok(false);
         }
         self.generation = generation;
         self.batches += 1;
-        let mut paths =
-            db.prepare_cached("SELECT id FROM paths WHERE generation=?1 AND object=?2")?;
-        for id in objects.iter().map(|o| &o.id).chain(removed) {
+        // Volume deletes a whole subtree for a removed directory. Track the
+        // objects under it too, including files with links outside the subtree.
+        let mut descendants = HashSet::new();
+        if !removed.is_empty() {
+            let mut subtree = db.prepare_cached(
+                "WITH RECURSIVE tree(id,object) AS (
+                     SELECT id,object FROM paths WHERE generation=?1 AND object=?2
+                     UNION SELECT p.id,p.object FROM tree t CROSS JOIN paths p
+                     WHERE p.generation=?1 AND p.parent=t.id
+                 ) SELECT object FROM tree WHERE object<>?2",
+            )?;
+            for id in removed {
+                let mut rows = subtree.query(params![generation, id])?;
+                while let Some(row) = rows.next()? {
+                    descendants.insert(row.get::<_, Vec<u8>>(0)?);
+                    if descendants.len() > MAX_CHANGES {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        let mut paths = db.prepare_cached(
+            "SELECT p.id,p.parent,p.name,o.kind FROM paths p
+             JOIN objects o ON o.generation=p.generation AND o.id=p.object
+             WHERE p.generation=?1 AND p.object=?2",
+        )?;
+        for id in objects
+            .iter()
+            .map(|o| &o.id)
+            .chain(removed)
+            .chain(&descendants)
+        {
             if !self.objects.insert(id.clone()) {
                 continue;
             }
-            if self.objects.len() > 4096 {
+            if self.objects.len() > MAX_CHANGES {
                 return Ok(false);
             }
             let mut rows = paths.query(params![generation, id])?;
             while let Some(row) = rows.next()? {
-                self.previous.push(row.get(0)?);
+                if row.get_ref(3)?.as_str()? == "folder" {
+                    self.directories.insert(
+                        row.get(0)?,
+                        DirectoryLink {
+                            object: id.clone(),
+                            parent: row.get(1)?,
+                            name: row.get(2)?,
+                        },
+                    );
+                } else {
+                    self.previous.push(row.get(0)?);
+                }
             }
         }
         Ok(entries
@@ -157,7 +203,7 @@ impl SearchIndex {
             || changes
                 .previous
                 .iter()
-                .any(|key| self.directory_ids.contains_key(key))
+                .any(|key| self.directories.ids.contains_key(key))
         {
             return Ok(None);
         }
@@ -181,8 +227,12 @@ impl SearchIndex {
             .map(|key| (key, None))
             .collect();
         let mut links = self.links.clone();
+        let mut directories = self.directories.clone();
+        let mut deleted = changes.directories.keys().collect::<HashSet<_>>();
+        let mut changed = HashMap::new();
+        let mut updated = Vec::new();
         let mut paths = tx.prepare(
-            "SELECT p.id,p.parent,p.name,o.size,o.created,o.modified,o.attributes
+            "SELECT p.id,p.parent,p.name,o.size,o.created,o.modified,o.attributes,o.kind
              FROM paths p JOIN objects o ON o.generation=p.generation AND o.id=p.object
              WHERE p.generation=?1 AND p.object=?2",
         )?;
@@ -191,35 +241,77 @@ impl SearchIndex {
             let mut rows = paths.query(params![self.generation, id])?;
             let mut seen = false;
             while let Some(row) = rows.next()? {
-                let Some(parent) = row
-                    .get_ref(1)?
-                    .as_blob_or_null()?
-                    .and_then(|key| self.directory_ids.get(key))
-                else {
+                let key: Vec<u8> = row.get(0)?;
+                let parent = row.get_ref(1)?.as_blob_or_null()?;
+                let name = row.get_ref(2)?.as_blob()?;
+                let kind = match row.get_ref(7)?.as_str()? {
+                    "folder" => {
+                        let old = changes.directories.get(&key);
+                        if old.is_some() != directories.ids.contains_key(&key)
+                            || old.is_some_and(|link| link.object != *id)
+                        {
+                            return Ok(None);
+                        }
+                        deleted.remove(&key);
+                        if old.is_none_or(|link| {
+                            link.parent.as_deref() != parent || link.name != name
+                        }) {
+                            let Some(parent) = parent else {
+                                return Ok(None);
+                            };
+                            if old.is_some_and(|link| link.parent.is_none()) {
+                                return Ok(None);
+                            }
+                            changed.insert(key.clone(), (parent.to_vec(), decode_name(name)?));
+                        }
+                        if parent.is_none() {
+                            continue;
+                        }
+                        CachedKind::Folder
+                    }
+                    "file" if !directories.ids.contains_key(&key) => CachedKind::File,
+                    _ => return Ok(None),
+                };
+                let Some(parent) = parent else {
                     return Ok(None);
                 };
                 if seen {
                     links.insert(id.clone());
                 }
                 seen = true;
-                let key: Vec<u8> = row.get(0)?;
-                let name = decode_name(row.get_ref(2)?.as_blob()?)?;
-                let entry = CachedEntry {
-                    parent: *parent,
-                    row: CachedRow {
-                        entry: key.as_slice().into(),
-                        object: id.as_slice().into(),
-                        folded: folded_name(&name),
-                        name: name.into_boxed_str(),
-                        kind: CachedKind::File,
-                        size: row.get::<_, Option<i64>>(3)?.map(|n| n as u64),
-                        created: decode_time_value(row.get_ref(4)?.as_blob_or_null()?)?,
-                        modified: decode_time_value(row.get_ref(5)?.as_blob_or_null()?)?,
-                        attributes: row.get(6)?,
-                    },
+                let name = decode_name(name)?;
+                let row = CachedRow {
+                    entry: key.as_slice().into(),
+                    object: id.as_slice().into(),
+                    folded: folded_name(&name),
+                    name: name.into_boxed_str(),
+                    kind,
+                    size: row.get::<_, Option<i64>>(3)?.map(|n| n as u64),
+                    created: decode_time_value(row.get_ref(4)?.as_blob_or_null()?)?,
+                    modified: decode_time_value(row.get_ref(5)?.as_blob_or_null()?)?,
+                    attributes: row.get(6)?,
                 };
-                edits.insert(key, Some(entry));
+                updated.push((parent.to_vec(), row));
             }
+        }
+        for key in deleted {
+            if changes.directories[key].parent.is_none()
+                || Arc::make_mut(&mut directories).remove(key).is_none()
+            {
+                return Ok(None);
+            }
+            edits.insert(key.clone(), None);
+        }
+        if !changed.is_empty()
+            && !Arc::make_mut(&mut directories).refresh(&tx, self.generation, changed)?
+        {
+            return Ok(None);
+        }
+        for (parent, row) in updated {
+            let Some(&parent) = directories.ids.get(&parent) else {
+                return Ok(None);
+            };
+            edits.insert(row.entry.to_vec(), Some(CachedEntry { parent, row }));
         }
         Ok(Some(Self {
             generation: self.generation,
@@ -228,10 +320,7 @@ impl SearchIndex {
             partial: false,
             needs_validation: false,
             startup_cache_loaded: false,
-            directories: self.directories.clone(),
-            folded_directories: self.folded_directories.clone(),
-            directory_entries: self.directory_entries.clone(),
-            directory_ids: self.directory_ids.clone(),
+            directories,
             entries: self.entries.replace(edits),
             links,
         }))

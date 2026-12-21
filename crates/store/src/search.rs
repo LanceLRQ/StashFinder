@@ -1,4 +1,6 @@
 use crate::volume::Volume;
+mod directories;
+use directories::{Directories, Directory};
 mod incremental;
 use incremental::EntryPages;
 pub(crate) use incremental::FileChanges;
@@ -26,11 +28,8 @@ pub struct SearchIndex {
     pub indexed_at: Option<u64>,
     pub needs_validation: bool,
     startup_cache_loaded: bool,
-    directories: Arc<Vec<String>>,
-    folded_directories: Arc<Vec<String>>,
-    directory_entries: Arc<Vec<Vec<u8>>>,
+    directories: Arc<Directories>,
     entries: EntryPages,
-    directory_ids: Arc<HashMap<Vec<u8>, usize>>,
     links: HashSet<Vec<u8>>,
 }
 
@@ -369,37 +368,31 @@ impl SearchIndex {
                 let node = nodes[index].take().context("目录节点缺失")?;
                 directories[index] = Some(if let Some(parent) = node.parent {
                     let prefix = directories[parent].as_deref().context("目录父链未解析")?;
-                    if prefix.is_empty() {
-                        node.name
-                    } else {
-                        format!("{prefix}\\{}", node.name)
-                    }
+                    Directory::child_path(prefix, node.name)
                 } else {
                     String::new()
                 });
             }
         }
         ensure!(!cancelled.load(Ordering::Relaxed), "搜索已取消");
-        let directories = directories
-            .into_iter()
-            .map(|d| d.context("目录路径缺失"))
-            .collect::<Result<Vec<_>>>()?;
-        let mut directory_entries = vec![vec![]; ids.len()];
-        for (id, index) in &ids {
-            directory_entries[*index] = id.clone();
+        let mut directory_entries = vec![None; ids.len()];
+        for (id, &index) in &ids {
+            let path = directories[index].take().context("目录路径缺失")?;
+            directory_entries[index] = Some(Arc::new(Directory::new(id.clone(), path)));
         }
         Ok(Self {
             revision,
             startup_cache_loaded: false,
-            folded_directories: Arc::new(directories.iter().map(|s| s.to_lowercase()).collect()),
-            directory_entries: Arc::new(directory_entries),
-            directory_ids: Arc::new(ids),
+            directories: Arc::new(Directories {
+                slots: directory_entries,
+                ids: Arc::new(ids),
+                free: Vec::new(),
+            }),
             links,
             generation,
             partial,
             indexed_at,
             needs_validation,
-            directories: Arc::new(directories),
             entries: EntryPages::new(entries),
         })
     }
@@ -416,20 +409,11 @@ impl SearchIndex {
         for entry in self.entries.iter() {
             ensure!(!cancelled.load(Ordering::Relaxed), "搜索已取消");
             let parent = &self.directories[entry.parent];
-            if query.matches_record(
-                &entry
-                    .row
-                    .record(parent, &self.folded_directories[entry.parent]),
-                mounts,
-            )? {
+            if query.matches_record(&entry.row.record(&parent.path, &parent.folded), mounts)? {
                 if rows.len() == limit {
                     return Ok(Matches { rows, more: true });
                 }
-                rows.push(
-                    entry
-                        .row
-                        .materialize(&self.directory_entries[entry.parent], parent),
-                );
+                rows.push(entry.row.materialize(&parent.id, &parent.path));
             }
         }
         Ok(Matches { rows, more: false })

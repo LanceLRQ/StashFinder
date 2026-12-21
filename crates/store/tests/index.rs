@@ -24,6 +24,234 @@ fn entry(id: u8, object: u8, parent: Option<u8>, name: &str) -> Entry {
 }
 
 #[test]
+fn directory_metadata_can_refresh_without_rebuilding_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Volume::create(&dir.path().join("volume.sqlite"), "{}").unwrap();
+    let g = db.begin_generation().unwrap();
+    let cursor = |next| Cursor {
+        journal: vec![1],
+        next,
+    };
+    let mut objects = [
+        object(1, true, None),
+        object(2, true, None),
+        object(3, false, Some(1)),
+        object(4, true, None),
+    ];
+    let mut entries = [
+        entry(1, 1, None, "\\"),
+        entry(2, 2, Some(1), "parent"),
+        entry(3, 3, Some(2), "child.txt"),
+        entry(4, 4, Some(1), "another"),
+    ];
+    db.write_batch(g, &objects, &entries, &[], Some(&cursor(1)))
+        .unwrap();
+    db.complete(g).unwrap();
+    db.publish(g).unwrap();
+    let old = SearchIndex::load(&db).unwrap().unwrap();
+    objects[1].modified = Some(54u64.to_le_bytes());
+    objects[2].size = Some(123);
+    let commit = |db: &mut Volume, entries: &[Entry], next| {
+        db.track_file_changes();
+        db.apply_incremental(
+            g,
+            Changes {
+                objects: &objects[..3],
+                entries: &entries[..3],
+                pending: &[],
+                removed: &[],
+                cursor: Some(&cursor(next)),
+                replace_links: true,
+            },
+        )
+        .unwrap();
+        db.finish_incremental(g).unwrap();
+    };
+    commit(&mut db, &entries, 2);
+    let updated = old
+        .refresh_files(&db)
+        .unwrap()
+        .expect("only metadata changed");
+    let rows = |idx: &SearchIndex| {
+        idx.search(
+            &Query::parse("parent", false).unwrap(),
+            &[],
+            200,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .rows
+    };
+    assert_eq!(rows(&old)[0].modified, None);
+    assert_eq!(rows(&updated)[0].modified.as_deref(), Some("54"));
+    assert_eq!(rows(&updated)[1].size.as_deref(), Some("123"));
+    assert_eq!(
+        rows(&updated),
+        rows(&SearchIndex::load(&db).unwrap().unwrap())
+    );
+    entries[1].parent = Some(vec![4]);
+    commit(&mut db, &entries, 3);
+    let moved = updated.refresh_files(&db).unwrap().expect("directory move");
+    assert_eq!(rows(&moved)[1].path, r"another\parent\child.txt");
+    entries[1].name = "PARENT".encode_utf16().collect();
+    commit(&mut db, &entries, 4);
+    let renamed = moved.refresh_files(&db).unwrap().expect("case-only rename");
+    assert_eq!(rows(&renamed)[1].path, r"another\PARENT\child.txt");
+    assert_eq!(rows(&updated)[1].path, r"parent\child.txt");
+    assert_eq!(
+        rows(&renamed),
+        rows(&SearchIndex::load(&db).unwrap().unwrap())
+    );
+    entries[1].parent = Some(vec![2]);
+    commit(&mut db, &entries, 5);
+    assert!(renamed.refresh_files(&db).unwrap().is_none());
+}
+
+#[test]
+fn directory_deltas_refresh_descendants_and_preserve_external_links() {
+    use stashfinder_core::search::{QueryOptions, Scope};
+    use stashfinder_store::search::query::{ResultSet, Source};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Volume::create(&dir.path().join("volume.sqlite"), "{}").unwrap();
+    let g = db.begin_generation().unwrap();
+    let cursor = |next| Cursor {
+        journal: vec![1],
+        next,
+    };
+    db.write_batch(
+        g,
+        &[object(1, true, None)],
+        &[entry(1, 1, None, "\\")],
+        &[],
+        Some(&cursor(1)),
+    )
+    .unwrap();
+    db.complete(g).unwrap();
+    db.publish(g).unwrap();
+    let root = SearchIndex::load(&db).unwrap().unwrap();
+    let hits = |idx: &SearchIndex, text: &str| {
+        idx.search(
+            &Query::parse(text, false).unwrap(),
+            &[],
+            200,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .rows
+    };
+    let apply = |db: &mut Volume,
+                 index: &SearchIndex,
+                 next,
+                 objects: &[Object],
+                 entries: &[Entry],
+                 removed: &[Vec<u8>]| {
+        db.track_file_changes();
+        db.apply_incremental(
+            g,
+            Changes {
+                objects,
+                entries,
+                removed,
+                pending: &[],
+                cursor: Some(&cursor(next)),
+                replace_links: true,
+            },
+        )
+        .unwrap();
+        db.finish_incremental(g).unwrap();
+        let updated = index
+            .refresh_files(db)
+            .unwrap()
+            .expect("local directory update");
+        assert_eq!(
+            hits(&updated, ""),
+            hits(&SearchIndex::load(db).unwrap().unwrap(), "")
+        );
+        updated
+    };
+    let created = apply(
+        &mut db,
+        &root,
+        2,
+        &[
+            object(2, true, None),
+            object(3, true, None),
+            object(4, false, Some(5)),
+            object(5, true, None),
+        ],
+        &[
+            entry(40, 4, Some(30), "item.txt"),
+            entry(30, 3, Some(20), "子目录"),
+            entry(20, 2, Some(1), "old"),
+            entry(41, 4, Some(1), "outside.txt"),
+            entry(50, 5, Some(1), "older"),
+        ],
+        &[],
+    );
+    let moved = apply(
+        &mut db,
+        &created,
+        3,
+        &[object(2, true, None)],
+        &[entry(20, 2, Some(50), "New")],
+        &[],
+    );
+    assert_eq!(hits(&created, "item.txt")[0].path, r"old\子目录\item.txt");
+    assert_eq!(
+        hits(&moved, "new item.txt")[0].path,
+        r"older\New\子目录\item.txt"
+    );
+    let deleted = apply(&mut db, &moved, 4, &[], &[], &[vec![2]]);
+    assert!(hits(&deleted, "item.txt").is_empty());
+    assert_eq!(hits(&deleted, "outside")[0].path, "outside.txt");
+    let cancel = AtomicBool::new(false);
+    deleted
+        .save_startup_cache(
+            &db,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+    let restored = SearchIndex::load_startup(&db, &cancel).unwrap().unwrap();
+    let added = apply(
+        &mut db,
+        &restored,
+        5,
+        &[object(6, true, None)],
+        &[entry(60, 6, Some(1), "fresh")],
+        &[],
+    );
+    let source = Source {
+        video_results: Default::default(),
+        id: "p".into(),
+        name: "p".into(),
+        filesystem: "fs".into(),
+        connection: "online".into(),
+        mounts: vec![],
+        index: Arc::new(added),
+        needs_validation: false,
+    };
+    let query = Query::parse(".txt", false).unwrap();
+    let all = ResultSet::run(
+        vec![source.clone()],
+        &query,
+        &QueryOptions::default(),
+        &cancel,
+    )
+    .unwrap();
+    assert!(!all.page(0, 1).unwrap()[0].hard_link);
+    let options = QueryOptions {
+        scope: Some(Scope {
+            partition_id: "p".into(),
+            entry: vec![20],
+            recursive: true,
+        }),
+        ..Default::default()
+    };
+    assert!(ResultSet::run(vec![source], &query, &options, &cancel).is_err());
+}
+
+#[test]
 fn file_updates_match_a_full_reload_and_preserve_old_snapshots() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("volume.sqlite");
@@ -124,7 +352,16 @@ fn file_updates_match_a_full_reload_and_preserve_old_snapshots() {
     )
     .unwrap();
     db.finish_incremental(g).unwrap();
-    assert!(updated.refresh_files(&db).unwrap().is_none());
+    let deleted = updated
+        .refresh_files(&db)
+        .unwrap()
+        .expect("subtree deletion");
+    assert_eq!(
+        results(&deleted),
+        results(&SearchIndex::load(&db).unwrap().unwrap())
+    );
+    assert_eq!(results(&deleted).as_array().unwrap().len(), 1);
+    assert_eq!(results(&deleted)[0]["path"], "link.txt");
     assert!(old.refresh_files(&db).unwrap().is_none());
 }
 

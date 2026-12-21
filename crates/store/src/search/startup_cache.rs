@@ -1,4 +1,4 @@
-use super::{CachedEntry, SearchIndex};
+use super::{CachedEntry, Directories, Directory, SearchIndex};
 use crate::volume::Volume;
 use anyhow::{Context, Result, ensure};
 use rusqlite::OptionalExtension;
@@ -13,7 +13,7 @@ use std::{
     time::Instant,
 };
 
-const MAGIC: &[u8; 8] = b"SFSC\x03\0\0\0";
+const MAGIC: &[u8; 8] = b"SFSC\x04\0\0\0";
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -31,18 +31,14 @@ fn filesystem_id(volume: &Volume) -> Result<String> {
 
 #[derive(Serialize)]
 struct ContentsRef<'a> {
-    directories: &'a [String],
-    folded_directories: &'a [String],
-    directory_entries: Vec<&'a serde_bytes::Bytes>,
+    directories: Vec<Option<&'a Directory>>,
     links: Vec<&'a serde_bytes::Bytes>,
     entries: Vec<&'a CachedEntry>,
 }
 
 #[derive(Deserialize)]
 struct Contents {
-    directories: Vec<String>,
-    folded_directories: Vec<String>,
-    directory_entries: Vec<serde_bytes::ByteBuf>,
+    directories: Vec<Option<Directory>>,
     links: Vec<serde_bytes::ByteBuf>,
     entries: Vec<CachedEntry>,
 }
@@ -107,24 +103,12 @@ impl SearchIndex {
         }
         let contents = Contents::deserialize(&mut decoder)?;
         ensure!(
-            contents.directories.len() == contents.folded_directories.len()
-                && contents.directories.len() == contents.directory_entries.len()
-                && contents
-                    .entries
-                    .iter()
-                    .all(|entry| entry.parent < contents.directories.len()),
+            contents
+                .entries
+                .iter()
+                .all(|entry| matches!(contents.directories.get(entry.parent), Some(Some(_)))),
             "搜索缓存目录无效"
         );
-        let directory_entries: Vec<_> = contents
-            .directory_entries
-            .into_iter()
-            .map(|id| id.into_vec())
-            .collect();
-        let directory_ids = directory_entries
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (id.clone(), i))
-            .collect();
         let links: HashSet<_> = contents.links.into_iter().map(|id| id.into_vec()).collect();
         ensure!(!cancelled.load(Ordering::Relaxed), "搜索已取消");
         Ok(Some(Self {
@@ -134,10 +118,7 @@ impl SearchIndex {
             indexed_at: version.completed,
             needs_validation: version.needs_validation,
             startup_cache_loaded: true,
-            directories: contents.directories.into(),
-            folded_directories: contents.folded_directories.into(),
-            directory_entries: directory_entries.into(),
-            directory_ids: std::sync::Arc::new(directory_ids),
+            directories: std::sync::Arc::new(Directories::from_slots(contents.directories)),
             links,
             entries: super::EntryPages::new(contents.entries),
         }))
@@ -161,12 +142,11 @@ impl SearchIndex {
         }
         let identity = filesystem_id(volume)?;
         let contents = ContentsRef {
-            directories: &self.directories,
-            folded_directories: &self.folded_directories,
-            directory_entries: self
-                .directory_entries
+            directories: self
+                .directories
+                .slots
                 .iter()
-                .map(|id| serde_bytes::Bytes::new(id))
+                .map(Option::as_deref)
                 .collect(),
             links: self
                 .links

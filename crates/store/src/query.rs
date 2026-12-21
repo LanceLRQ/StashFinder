@@ -53,11 +53,10 @@ fn synthetic_range(start: usize, count: usize) -> Source {
             indexed_at: Some(1),
             needs_validation: false,
             startup_cache_loaded: false,
-            directories: Arc::new(vec!["项目\\aaa\\level-1\\level-2\\深目录".into()]),
-            folded_directories: Arc::new(vec!["项目\\aaa\\level-1\\level-2\\深目录".into()]),
-            directory_entries: Arc::new(vec![vec![0]]),
+            directories: Arc::new(super::Directories::from_slots(vec![Some(
+                super::Directory::new(vec![0], "项目\\aaa\\level-1\\level-2\\深目录".into()),
+            )])),
             entries: super::EntryPages::new(entries),
-            directory_ids: Arc::new(std::collections::HashMap::from([(vec![0], 0)])),
             links: std::collections::HashSet::new(),
         }),
     }
@@ -130,22 +129,22 @@ impl ResultSet {
                     .map(|scope| {
                         source
                             .index
-                            .directory_ids
+                            .directories
+                            .ids
                             .get(&scope.entry)
-                            .map(|i| source.index.directories[*i].as_str())
+                            .map(|i| source.index.directories[*i].path.as_str())
                             .context("搜索目录已不存在")
                     })
                     .transpose()?;
                 let entries = &source.index.entries;
                 for (i, entry) in entries.scan(worker, workers) {
                     ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
+                    let directory = &source.index.directories[entry.parent];
                     if let Some(scope) = scope {
-                        if !scope.recursive
-                            && source.index.directory_entries[entry.parent] != scope.entry
-                        {
+                        if !scope.recursive && directory.id != scope.entry {
                             continue;
                         }
-                        let parent = &source.index.directories[entry.parent];
+                        let parent = &directory.path;
                         let prefix = prefix.unwrap();
                         if scope.recursive
                             && !prefix.is_empty()
@@ -158,10 +157,7 @@ impl ResultSet {
                         }
                     }
                     let row = &entry.row;
-                    let mut record = row.record(
-                        &source.index.directories[entry.parent],
-                        &source.index.folded_directories[entry.parent],
-                    );
+                    let mut record = row.record(&directory.path, &directory.folded);
                     if !options.video_extensions.is_empty() {
                         record.analysed_video =
                             source.video_results.get(row.object.as_ref()).copied();
@@ -269,9 +265,13 @@ impl ResultSet {
                         let ap = sa.index.entries[a.entry as usize].parent;
                         let bp = sb.index.entries[b.entry as usize].parent;
                         if options.case_sensitive {
-                            sa.index.directories[ap].cmp(&sb.index.directories[bp])
+                            sa.index.directories[ap]
+                                .path
+                                .cmp(&sb.index.directories[bp].path)
                         } else {
-                            sa.index.folded_directories[ap].cmp(&sb.index.folded_directories[bp])
+                            sa.index.directories[ap]
+                                .folded
+                                .cmp(&sb.index.directories[bp].folded)
                         }
                     }
                     .then_with(|| {
@@ -337,10 +337,8 @@ impl ResultSet {
             .map(|r| {
                 let s = &self.sources[r.source as usize];
                 let entry = &s.index.entries[r.entry as usize];
-                let file = entry.row.materialize(
-                    &s.index.directory_entries[entry.parent],
-                    &s.index.directories[entry.parent],
-                );
+                let directory = &s.index.directories[entry.parent];
+                let file = entry.row.materialize(&directory.id, &directory.path);
                 SearchHit {
                     duplicate_group: (r.group > 0).then_some(r.group),
                     hard_link: s.index.links.contains(&file.object),
