@@ -589,6 +589,7 @@ mod tests {
             online: true,
             target: PreparedTarget {
                 file: ResolvedEntry {
+                    thumbnail_base: None,
                     content_version: None,
                     reference: EntryRef {
                         partition_id: "p".into(),

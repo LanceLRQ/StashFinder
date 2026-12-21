@@ -62,6 +62,103 @@ fn fixture(path: &std::path::Path) -> (Volume, EntryRef) {
 }
 
 #[test]
+#[ignore = "requires a copyable local volume index in STASHFINDER_TEST_VOLUME"]
+fn verify_thumbnail_identities_on_legacy_catalog_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.sqlite");
+    std::fs::copy(std::env::var_os("STASHFINDER_TEST_VOLUME").unwrap(), &path).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let manifest: String = db
+        .query_row("SELECT value FROM manifest WHERE id=1", [], |r| r.get(0))
+        .unwrap();
+    let ids: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    let scope = ThumbnailScope {
+        partition_id: ids["partition_id"].as_str().unwrap().into(),
+        filesystem_id: ids["filesystem_id"].as_str().unwrap().into(),
+        generation: None,
+        folder: None,
+        analyse: false,
+        types: ThumbnailTypes::default(),
+    };
+    let plan = file_operations::ThumbnailPlan::build(
+        &path,
+        &scope,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    let mut objects = std::collections::HashSet::new();
+    let mut offset = 0;
+    let mut checked = 0;
+    let mut unknown = 0;
+    while offset < plan.total() {
+        let page = plan.page(offset).unwrap();
+        offset += page.files.len() + page.unavailable;
+        let proofs = page
+            .files
+            .iter()
+            .filter_map(|file| file.thumbnail_proof())
+            .collect::<Vec<_>>();
+        for proof in &proofs {
+            objects.insert(proof.frn);
+        }
+        let outcomes = file_operations::thumbnail_review(&path, &proofs).unwrap();
+        assert!(!outcomes.contains(&Some(true)));
+        checked += outcomes.iter().filter(|s| s.is_some()).count();
+        unknown += outcomes.iter().filter(|s| s.is_none()).count();
+    }
+    eprintln!(
+        "paths={}, distinct={}, confirmed={}, preserved={}",
+        offset,
+        objects.len(),
+        checked,
+        unknown
+    );
+    assert!(checked + unknown > 0);
+}
+
+#[test]
+fn thumbnail_review_requires_a_continuous_published_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = &temp.path().join("index.db");
+    let (_volume, reference) = fixture(path);
+    let sql = rusqlite::Connection::open(path).unwrap();
+    assert!(
+        file_operations::record(path, &reference)
+            .unwrap()
+            .thumbnail_base
+            .is_none()
+    );
+    sql.execute_batch("UPDATE generations SET journal=zeroblob(8),next_usn=5")
+        .unwrap();
+    let row = file_operations::record(path, &reference).unwrap();
+    let mut proof = row.thumbnail_proof().unwrap();
+    let check = |p: &ThumbnailProof| {
+        file_operations::thumbnail_review(path, std::slice::from_ref(p)).unwrap()[0]
+    };
+    assert_eq!(check(&proof), Some(false));
+    sql.execute_batch("DELETE FROM paths WHERE id=x'03'")
+        .unwrap();
+    assert_eq!(check(&proof), Some(false));
+    sql.execute_batch("UPDATE objects SET content_version=42")
+        .unwrap();
+    assert_eq!(check(&proof), Some(true));
+    sql.execute_batch("INSERT INTO pending_metadata SELECT generation,id FROM objects")
+        .unwrap();
+    assert_eq!(check(&proof), None);
+    sql.execute_batch(
+        "DELETE FROM pending_metadata;UPDATE generations SET phase='needs_validation'",
+    )
+    .unwrap();
+    assert_eq!(check(&proof), None);
+    sql.execute_batch("UPDATE generations SET phase='ready',thumbnail_base=33")
+        .unwrap();
+    assert_eq!(check(&proof), None);
+    proof.base = 33;
+    proof.frn = 999;
+    assert_eq!(check(&proof), Some(true));
+}
+
+#[test]
 fn thumbnail_pages_cover_the_selected_scope_and_keep_the_generation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v.sqlite");

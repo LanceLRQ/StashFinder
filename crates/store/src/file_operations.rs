@@ -106,20 +106,22 @@ fn resolve_in(
         None
     };
     let metadata = if version >= 7 && source == "ntfs64" {
-        "SELECT size,created,modified,coalesce(content_version,(SELECT thumbnail_base FROM generations WHERE id=?1)) FROM objects WHERE generation=?1 AND id=?2"
+        "SELECT size,created,modified,coalesce(content_version,(SELECT thumbnail_base FROM generations WHERE id=?1)),(SELECT CASE WHEN length(journal)=8 AND next_usn IS NOT NULL THEN coalesce(thumbnail_base,0) END FROM generations WHERE id=?1) FROM objects WHERE generation=?1 AND id=?2"
     } else {
-        "SELECT size,created,modified,NULL FROM objects WHERE generation=?1 AND id=?2"
+        "SELECT size,created,modified,NULL,NULL FROM objects WHERE generation=?1 AND id=?2"
     };
-    let (size, created, modified, content_version) =
+    let (size, created, modified, content_version, thumbnail_base) =
         tx.query_row(metadata, params![generation, object], |r| {
             Ok((
                 r.get::<_, Option<i64>>(0)?,
                 r.get::<_, Option<Vec<u8>>>(1)?,
                 r.get::<_, Option<Vec<u8>>>(2)?,
                 r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
             ))
         })?;
     let result = ResolvedEntry {
+        thumbnail_base,
         content_version,
         size,
         created: crate::search::decode_time(created)?
@@ -142,6 +144,44 @@ fn resolve_in(
     Ok(result)
 }
 
+/// Only a complete published USN snapshot can establish that a cached version is stale.
+pub fn thumbnail_review(path: &Path, proofs: &[ThumbnailProof]) -> Result<Vec<Option<bool>>> {
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = db.transaction()?;
+    let manifest: String =
+        tx.query_row("SELECT value FROM manifest WHERE id=1", [], |r| r.get(0))?;
+    let manifest: serde_json::Value = serde_json::from_str(&manifest)?;
+    let snapshot:Option<(i64,i64)>=tx.query_row(
+        "SELECT g.id,coalesce(g.thumbnail_base,0) FROM generations g JOIN index_state s ON s.active_generation=g.id
+        WHERE s.id=1 AND g.complete=1 AND g.phase='ready' AND g.error IS NULL AND length(g.journal)=8 AND g.next_usn IS NOT NULL
+        AND NOT EXISTS(SELECT 1 FROM pending_metadata WHERE generation=g.id)
+        AND NOT EXISTS(SELECT 1 FROM generations WHERE id>g.id)",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let Some((generation, base)) = snapshot else {
+        return Ok(vec![None; proofs.len()]);
+    };
+    let mut stmt=tx.prepare("SELECT source,coalesce(content_version,(SELECT thumbnail_base FROM generations WHERE id=?1)) FROM objects WHERE generation=?1 AND id=?2")?;
+    proofs
+        .iter()
+        .map(|proof| {
+            if proof.base != base
+                || manifest["partition_id"] != proof.partition_id
+                || manifest["filesystem_id"] != proof.filesystem_id
+            {
+                return Ok(None);
+            }
+            let current = stmt
+                .query_row(params![generation, proof.frn.to_le_bytes()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+                })
+                .optional()?;
+            Ok(match current {
+                None => Some(true),
+                Some((source, version)) if source == "ntfs64" => Some(version != proof.version),
+                _ => None,
+            })
+        })
+        .collect()
+}
 pub fn directory_refs(
     path: &Path,
     context: &EntryRef,

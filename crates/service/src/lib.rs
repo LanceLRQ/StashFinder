@@ -347,6 +347,11 @@ pub async fn serve_runtime(
                             .context("索引服务未配置")?
                             .selection_destination(&reference, &assets.snapshot())?,
                     ))),
+                    Action::ThumbnailReview(proofs) => Ok(Response::ThumbnailReview(
+                        indexes
+                            .context("索引服务未配置")?
+                            .thumbnail_review(&proofs, &assets.snapshot())?,
+                    )),
                     Action::FileInspect(reference) => Ok(Response::VisualRecord(Box::new(
                         indexes
                             .context("索引服务未配置")?

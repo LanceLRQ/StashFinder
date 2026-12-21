@@ -7,7 +7,7 @@ pub struct NativeIdentity {
     pub file: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntryRef {
     pub partition_id: String,
@@ -27,6 +27,8 @@ pub enum ExpectedIdentity {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ResolvedEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_base: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_version: Option<i64>,
     pub reference: EntryRef,
     pub relative: Vec<u16>,
@@ -37,6 +39,33 @@ pub struct ResolvedEntry {
     pub created: Option<u64>,
     pub modified: Option<u64>,
     pub identity: Option<ExpectedIdentity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThumbnailProof {
+    pub partition_id: String,
+    pub filesystem_id: String,
+    pub frn: u64,
+    pub base: i64,
+    pub version: Option<i64>,
+}
+
+impl ResolvedEntry {
+    pub fn thumbnail_proof(&self) -> Option<ThumbnailProof> {
+        let ExpectedIdentity::Ntfs { frn } = self.identity.as_ref()? else {
+            return None;
+        };
+        if self.folder {
+            return None;
+        }
+        Some(ThumbnailProof {
+            base: self.thumbnail_base?,
+            partition_id: self.reference.partition_id.clone(),
+            filesystem_id: self.reference.filesystem_id.clone(),
+            frn: *frn,
+            version: self.content_version,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

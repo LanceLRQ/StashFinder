@@ -287,6 +287,25 @@ impl Indexes {
             .unwrap_or_else(|e| e.into_inner())
             .destination(reference, snapshot)
     }
+    pub fn thumbnail_review(
+        &self,
+        proofs: &[stashfinder_core::file_operations::ThumbnailProof],
+        snapshot: &Snapshot,
+    ) -> Result<Vec<Option<bool>>> {
+        anyhow::ensure!((1..=256).contains(&proofs.len()), "缩略图检查批次无效");
+        let status = self.status(&proofs[0].partition_id);
+        if status.phase != "ready"
+            || status.error.is_some()
+            || status.journal_missing
+            || status.active_generation != status.generation
+        {
+            return Ok(vec![None; proofs.len()]);
+        }
+        self.selection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .thumbnail_review(proofs, snapshot)
+    }
     pub fn selection_inspect(
         &self,
         reference: &stashfinder_core::file_operations::EntryRef,

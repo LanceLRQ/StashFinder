@@ -29,6 +29,32 @@ struct Slot {
     touched: Instant,
 }
 impl Selection {
+    pub fn thumbnail_review(
+        &self,
+        proofs: &[ThumbnailProof],
+        snapshot: &Snapshot,
+    ) -> Result<Vec<Option<bool>>> {
+        let first = proofs.first().context("未提供图片来源")?;
+        let unknown = vec![None; proofs.len()];
+        if snapshot.busy
+            || snapshot.error.is_some()
+            || !snapshot.assets.iter().any(|a| {
+                a.registration.partition_id == first.partition_id
+                    && a.registration.filesystem_id == first.filesystem_id
+                    && a.registration.state == "ready"
+                    && a.connection == "online"
+                    && a.error.is_none()
+            })
+        {
+            return Ok(unknown);
+        }
+        let catalog = Catalog::read(&self.root)?;
+        let registered = catalog.get(&first.partition_id)?;
+        if registered.state != "ready" || registered.filesystem_id != first.filesystem_id {
+            return Ok(unknown);
+        }
+        file_operations::thumbnail_review(&catalog.volume_path(&registered.filesystem_id)?, proofs)
+    }
     pub fn inspect(&self, reference: &EntryRef, snapshot: &Snapshot) -> Result<VisualRecord> {
         let catalog = Catalog::read(&self.root)?;
         let registered = catalog.get(&reference.partition_id)?;
