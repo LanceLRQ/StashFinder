@@ -297,6 +297,22 @@ fn visible_type_icons() -> Result<()> {
             .borrow()
             .values()
             .any(|id| id == &pending);
+        // Switching to a short tab must restore even the clipped part of the first row.
+        place(hwnd, 0, 0, 1000, 650);
+        app.tabs.borrow_mut().active_mut().layout = crate::preferences::FileView::Large;
+        app.present(true);
+        app.apply_selection(&Selection::Positions(vec![39]));
+        send(app.list, LVM_ENSUREVISIBLE, 39, 0);
+        let scroll_y = || {
+            let mut origin = POINT::default();
+            send(app.list, LVM_GETORIGIN, 0, (&raw mut origin) as isize);
+            origin.y
+        };
+        let before_switch = scroll_y();
+        app.activate(0);
+        app.activate(1);
+        let after_switch = scroll_y();
+        let selected = app.single();
         app.set_images(0);
         DESKTOP.set(None);
         DestroyWindow(hwnd)?;
@@ -311,6 +327,12 @@ fn visible_type_icons() -> Result<()> {
             "a refresh of unchanged visible files cancelled the queued preview"
         );
         assert!(cancelled, "off-screen requests must leave the queue");
+        assert!(before_switch > 0);
+        assert_eq!(selected, Some(39));
+        assert_eq!(
+            after_switch, before_switch,
+            "lost grid position on tab switch"
+        );
         assert_eq!(visible.0, 0);
         assert!((6..40).contains(&visible.1), "visible range {visible:?}");
         assert!(
@@ -468,22 +490,28 @@ impl Desktop {
             &self.local_path,
         )
     }
+    pub(super) fn grid_metrics(&self) -> Option<(usize, usize, usize, usize)> {
+        if self.images.size.get() <= 18 {
+            return None;
+        }
+        // In icon view the top index is always zero and cache hints may cover
+        // just one repainted item. Use the actual grid, including partial rows.
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        // SAFETY: The list belongs to this thread and both outputs live through the calls.
+        let _ = unsafe { GetClientRect(self.list, &mut client) };
+        send(self.list, LVM_GETORIGIN, 0, (&raw mut origin) as isize);
+        let spacing = send(self.list, LVM_GETITEMSPACING, 0, 0) as u32;
+        let width = (spacing & 0xffff).max(1) as usize;
+        let height = (spacing >> 16).max(1) as usize;
+        let columns = (client.right as usize / width).max(1);
+        let offset = origin.y.max(0) as usize;
+        Some((columns, height, offset, client.bottom as usize))
+    }
     pub(super) fn visible_range(&self) -> (usize, usize) {
-        if self.images.size.get() > 18 {
-            // In icon view the top index is always zero and cache hints may cover
-            // just one repainted item. Use the actual grid, including partial rows.
-            let mut client = RECT::default();
-            let mut origin = POINT::default();
-            // SAFETY: The list belongs to this thread and both outputs live through the calls.
-            let _ = unsafe { GetClientRect(self.list, &mut client) };
-            send(self.list, LVM_GETORIGIN, 0, (&raw mut origin) as isize);
-            let spacing = send(self.list, LVM_GETITEMSPACING, 0, 0) as u32;
-            let width = (spacing & 0xffff).max(1) as usize;
-            let height = (spacing >> 16).max(1) as usize;
-            let columns = (client.right as usize / width).max(1);
-            let offset = origin.y.max(0) as usize;
+        if let Some((columns, height, offset, viewport)) = self.grid_metrics() {
             let first = offset / height * columns;
-            let end = (offset + client.bottom as usize).div_ceil(height) * columns;
+            let end = (offset + viewport).div_ceil(height) * columns;
             return (first, end.max(first + 1));
         }
         let top = send(self.list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;

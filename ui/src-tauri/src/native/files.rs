@@ -230,11 +230,15 @@ impl Desktop {
             self.files_submit(false);
         }
         let positions = self.selection();
-        let top = self.visible_range().0;
+        let (top, inset) = match self.grid_metrics() {
+            Some((columns, height, offset, _)) => (offset / height * columns, offset % height),
+            None => (self.visible_range().0, 0),
+        };
         let mut tabs = self.tabs.borrow_mut();
         let tab = tabs.active_mut();
         tab.selected = positions;
         tab.top = top;
+        tab.grid_inset = inset;
     }
     pub(super) fn activate(&self, i: usize) {
         {
@@ -521,7 +525,15 @@ impl Desktop {
         if count > 0 {
             if reset {
                 self.apply_selection(&self.tabs.borrow().active().selected);
-                send(self.list, LVM_ENSUREVISIBLE, top.min(count - 1), 0);
+                let top = top.min(count - 1);
+                if let Some((columns, height, offset, _)) = self.grid_metrics() {
+                    // ENSUREVISIBLE only moves the saved row into view, not to its old position.
+                    let inset = self.tabs.borrow().active().grid_inset.min(height - 1);
+                    let target = top / columns * height + inset;
+                    send(self.list, LVM_SCROLL, 0, target as isize - offset as isize);
+                } else {
+                    send(self.list, LVM_ENSUREVISIBLE, top, 0);
+                }
             }
             let (first, end) = self.visible_range();
             if first < count {
@@ -1527,6 +1539,7 @@ impl Desktop {
                 }
                 tab.selected = Selection::None;
                 tab.top = 0;
+                tab.grid_inset = 0;
             }
             match result {
                 Ok((meta, rows)) => {
@@ -1655,6 +1668,7 @@ impl Desktop {
         let request = directory_request(b, false);
         tab.selected = Selection::None;
         tab.top = 0;
+        tab.grid_inset = 0;
         tab.epoch += 1;
         tab.pending = request.is_some();
         tab.status = if request.is_some() {
@@ -1763,6 +1777,7 @@ impl Desktop {
                         return;
                     }
                     tab.top = 0;
+                    tab.grid_inset = 0;
                     tab.index_dirty = false;
                 }
                 let mut dirty = Vec::new();
