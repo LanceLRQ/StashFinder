@@ -17,6 +17,15 @@ use windows::Win32::Graphics::Gdi::{
 pub(super) const REBUILD_THUMBNAIL: usize = 320;
 pub(super) const KEEP_THUMBNAIL: usize = 321;
 type Key = (TabId, u64, usize);
+// A refresh may advance the revision while extraction is in progress. Keep the
+// request for the same visible entry, but publish only against its full version.
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct PendingKey {
+    position: usize,
+    filesystem: String,
+    generation: String,
+    entry: Vec<u8>,
+}
 // The list generation already distinguishes icon sizes and display DPI.
 fn type_key(name: &str, folder: bool) -> String {
     if folder {
@@ -64,7 +73,7 @@ pub(super) struct Images {
     generation: Cell<u64>,
     entry_icons: RefCell<HashMap<EntryIconKey, i32>>,
     free_slots: RefCell<Vec<i32>>,
-    pending: RefCell<HashMap<Key, String>>,
+    pending: RefCell<HashMap<PendingKey, String>>,
     pending_types: RefCell<HashSet<String>>,
     type_icons: RefCell<HashMap<String, i32>>,
     queued: Cell<bool>,
@@ -239,11 +248,51 @@ fn visible_type_icons() -> Result<()> {
         };
         app.files_notify(&hint.hdr, LPARAM((&raw const hint) as isize));
         let visible = app.visible_range();
+        // Keep the async queue in flight until the next message pump.
+        app.load_images();
+        let pending = app
+            .images
+            .pending
+            .borrow()
+            .values()
+            .next()
+            .cloned()
+            .unwrap();
+        {
+            let mut tabs = app.tabs.borrow_mut();
+            tabs.active_mut().epoch += 1;
+            let Page::Search(search) = &mut tabs.active_mut().pane else {
+                unreachable!()
+            };
+            for hit in search.rows.values_mut() {
+                hit.revision += 1;
+            }
+        }
+        app.load_images();
+        let kept = app
+            .images
+            .pending
+            .borrow()
+            .values()
+            .any(|id| id == &pending);
         send(app.list, LVM_ENSUREVISIBLE, 39, 0);
         let scrolled = app.visible_range();
+        app.load_images();
+        let cancelled = !app
+            .images
+            .pending
+            .borrow()
+            .values()
+            .any(|id| id == &pending);
+        app.set_images(0);
         DESKTOP.set(None);
         DestroyWindow(hwnd)?;
         assert_eq!(icons.len(), 5);
+        assert!(
+            kept,
+            "a refresh of unchanged visible files cancelled the queued preview"
+        );
+        assert!(cancelled, "off-screen requests must leave the queue");
         assert_eq!(visible.0, 0);
         assert!((6..40).contains(&visible.1), "visible range {visible:?}");
         assert!(
@@ -591,10 +640,6 @@ impl Desktop {
         if size == 0 || self.images.list.get().is_invalid() {
             return;
         }
-        let (tab, epoch) = {
-            let tabs = self.tabs.borrow();
-            (tabs.active().id, tabs.active().epoch)
-        };
         let (start, end) = self.visible_range();
         let end = end.min(send(self.list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize);
         let dirty = self.images.dirty.take();
@@ -618,7 +663,13 @@ impl Desktop {
             let specific = needs_file_image(&ext, record.online, size > 18);
             *types.entry(ext).or_default() += 1;
             if specific {
-                records.push(((tab, epoch, pos), record));
+                let key = PendingKey {
+                    position: pos,
+                    filesystem: record.reference.filesystem_id.clone(),
+                    generation: record.reference.generation.clone(),
+                    entry: record.reference.entry.clone(),
+                };
+                records.push((key, record));
             }
         }
         if self.images.type_icons.borrow().len() >= 256 {
@@ -647,8 +698,8 @@ impl Desktop {
                 false
             });
         }
-        self.images.pending.borrow_mut().retain(|&(t, e, p), id| {
-            if (t, e) == (tab, epoch) && (start..end).contains(&p) {
+        self.images.pending.borrow_mut().retain(|pending, id| {
+            if records.iter().any(|(key, _)| key == pending) {
                 return true;
             }
             visuals::cancel(&self.visuals, id);
@@ -711,7 +762,7 @@ impl Desktop {
             self.images
                 .pending
                 .borrow_mut()
-                .insert(key, request.clone());
+                .insert(key.clone(), request.clone());
             let visuals = self.visuals.clone();
             let paths = self.paths();
             let kind = if size > 18 && record.row.kind != "folder" {
@@ -749,11 +800,9 @@ impl Desktop {
                     app.images.pending.borrow_mut().remove(&key);
                     app.queue_images();
                     if app.images.entry_icons.borrow().contains_key(&ekey)
-                        || !{
-                            let tabs = app.tabs.borrow();
-                            (tabs.active().id, tabs.active().epoch) == (key.0, key.1)
-                        }
-                        || app.record(key.2).is_none_or(|r| entry_key(&r) != ekey)
+                        || app
+                            .record(key.position)
+                            .is_none_or(|r| entry_key(&r) != ekey)
                     {
                         return;
                     }
