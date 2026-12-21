@@ -410,6 +410,45 @@ fn failed_incremental_fixture(
 }
 
 #[test]
+fn shutdown_during_detection_leaves_sync_for_the_next_start() {
+    use stashfinder_store::{tasks::Tasks, volume::Volume};
+    let (dir, snapshot, path, generation, failed) = failed_incremental_fixture(1);
+    let mut tasks = Tasks::open(dir.path()).unwrap();
+    tasks.set_state(&failed, "completed", None).unwrap();
+    tasks.set_enabled(true).unwrap();
+    let detecting = Arc::new(AtomicBool::new(false));
+    let signal = detecting.clone();
+    let source = || {
+        Disk(
+            Arc::default(),
+            Arc::new(AtomicBool::new(true)),
+            0..=200,
+            None,
+        )
+    };
+    let worker = Runner::start_with_source(dir.path().into(), move |_| {
+        if !signal.swap(true, Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        Ok(Box::new(source()))
+    });
+    wait_until(|| worker.ready());
+    worker.observe(snapshot.clone());
+    wait_until(|| detecting.load(Ordering::SeqCst));
+    drop(worker);
+    let rows = tasks.list().unwrap();
+    assert!(rows.iter().all(|t| t.state != "failed"), "{rows:?}");
+    let db = Volume::open(&path).unwrap();
+    assert_eq!(db.cursor(generation).unwrap().unwrap().next, 100);
+
+    let worker = Runner::start_with_source(dir.path().into(), move |_| Ok(Box::new(source())));
+    wait_until(|| worker.ready());
+    worker.observe(snapshot);
+    wait_until(|| db.cursor(generation).unwrap().unwrap().next == 200);
+    assert!(db.has_object(generation, &20u64.to_le_bytes()).unwrap());
+}
+
+#[test]
 fn retry_incremental_with_a_valid_cursor_keeps_the_active_generation() {
     let (dir, snapshot, path, generation, failed) = failed_incremental_fixture(1);
     let partition = &snapshot.assets[0].registration.partition_id;

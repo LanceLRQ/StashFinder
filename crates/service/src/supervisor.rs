@@ -701,15 +701,12 @@ impl Runner {
 }
 impl Drop for Runner {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
-        for task in self
-            .shared
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
         {
-            task.cancel.store(true, Ordering::Release);
+            let active = self.shared.active.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.stop.store(true, Ordering::Release);
+            for task in active.values() {
+                task.cancel.store(true, Ordering::Release);
+            }
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -1042,6 +1039,9 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
                     };
                     shared.with_tasks(|t| t.enqueue(id, kind, IndexMode::Journal, true).map(Some))
                 })();
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
                 match detected {
                     Ok(Some(task)) => {
                         selected = Some((task, asset.clone()));
@@ -1081,6 +1081,9 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
             let cancel = Arc::new(AtomicBool::new(false));
             let started = {
                 let mut active = shared.active.lock().unwrap_or_else(|e| e.into_inner());
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
                 shared
                     .with_tasks(|t| {
                         let current = t.get(&task.id)?;
