@@ -24,15 +24,19 @@ pub(super) const BATCH: usize = 313;
 const TASK_CHOOSE: usize = 314;
 pub(super) const TASK_GROUP_FIRST: usize = 315;
 pub(super) const TASK_PARTITION: usize = 319;
+pub(super) const ASSET_DETAILS: usize = 689;
 pub(super) const TASK_GROUPS: [&str; 4] = ["最近动态", "当前", "需处理", "历史"];
 const RECENT_TASK_LIMIT: usize = 5;
 pub(super) const ASSET_MENU: &[(usize, &str)] = &[
     (files::OPEN, "浏览所选分区"),
+    (ASSET_DETAILS, "分区详情…"),
+    (0, ""),
     (REGISTER, "登记分区…"),
     (INDEX, "索引设置…"),
     (CANCEL_TASK, "取消索引"),
     (RETRY_ASSET, "重试初始化"),
     (ANALYZE, "分析文件…"),
+    (0, ""),
     (RENAME, "重命名…"),
     (REMOVE, "移除登记…"),
     (REFRESH_DEVICES, "刷新设备"),
@@ -40,30 +44,27 @@ pub(super) const ASSET_MENU: &[(usize, &str)] = &[
 pub(super) const TASK_MENU: &[(usize, &str)] = &[
     (TASK_FILTER, "任务分类与分区…"),
     (TASK_DETAIL, "任务详情…"),
+    (0, ""),
     (CANCEL_TASK, "取消任务"),
     (RETRY_TASK, "重试任务"),
     (PAUSE, "暂停分区"),
     (RESUME, "继续分区…"),
     (TASK_CHOOSE, "选择索引方式…"),
-    (BATCH, "缩略图与文件分析进度…"),
+    (0, ""),
+    (BATCH, "分析与缩略图进度…"),
     (REFRESH, "刷新任务"),
 ];
 pub(super) const ASSET_COLUMNS: &[(&str, i32)] = &[
-    ("分区", 150),
-    ("物理硬盘", 152),
-    ("挂载点", 96),
-    ("文件系统", 76),
-    ("连接状态", 104),
-    ("容量", 172),
-    ("索引", 108),
+    ("分区", 182),
+    ("连接", 104),
+    ("索引", 124),
+    ("已用 / 总容量", 230),
 ];
 pub(super) const TASK_COLUMNS: &[(&str, i32)] = &[
-    ("分区", 156),
-    ("任务", 119),
-    ("状态", 119),
-    ("执行阶段", 165),
-    ("更新时间", 155),
-    ("原因", 250),
+    ("分区", 166),
+    ("任务", 122),
+    ("状态", 126),
+    ("更新时间", 164),
 ];
 
 pub(super) enum AssetRow {
@@ -129,7 +130,7 @@ fn volume_name(o: &Observation) -> String {
         .unwrap_or("未命名分区")
         .into()
 }
-fn eligible(asset: &Asset) -> bool {
+pub(super) fn eligible(asset: &Asset) -> bool {
     asset.connection == "online"
         && asset.error.is_none()
         && asset.registration.state == "ready"
@@ -158,14 +159,17 @@ fn filtered_task_group(task: &Task, partition: Option<&str>) -> Option<usize> {
         .then_some(group)
 }
 
+fn is_brief_sync(task: &Task, now: u64) -> bool {
+    task.automatic
+        && task.kind == "sync"
+        && matches!(task.state.as_str(), "queued" | "running")
+        && now.saturating_sub(task.updated) < 3
+}
+
 pub(super) fn status_sync_count(tasks: &[Task], now: u64) -> usize {
     tasks
         .iter()
-        .filter(|task| {
-            task.state == "running"
-                && task.kind == "sync"
-                && (!task.automatic || now.saturating_sub(task.updated) >= 3)
-        })
+        .filter(|task| task.state == "running" && task.kind == "sync" && !is_brief_sync(task, now))
         .count()
 }
 
@@ -366,29 +370,21 @@ impl Desktop {
         let r = &asset.registration;
         let o = &r.observation;
         match col {
-            0 => r.name.clone(),
-            1 => disk_label(o.model.as_deref(), o.disk_bytes, &r.disk_id),
-            2 => {
-                if asset.mounts.is_empty() && !o.mounts.is_empty() {
-                    format!("上次 {}", o.mounts.join("、"))
-                } else {
-                    asset.mounts.join("、")
+            0 => match asset.mounts.first() {
+                Some(mount) if !r.name.eq_ignore_ascii_case(mount) => {
+                    format!("{} ({mount})", r.name)
                 }
-            }
-            3 => o
-                .identity
-                .filesystem
-                .clone()
-                .unwrap_or_else(|| "未知".into()),
-            4 => connection(asset).into(),
-            5 => o.capacity.as_ref().map_or("未知".into(), |c| {
+                _ => r.name.clone(),
+            },
+            1 => connection(asset).into(),
+            3 => o.capacity.as_ref().map_or("未知".into(), |c| {
                 format!(
                     "{} / {}",
                     bytes(c.total.saturating_sub(c.free)),
                     bytes(c.total)
                 )
             }),
-            6 => {
+            2 => {
                 if self
                     .task_indexes
                     .borrow()
@@ -400,7 +396,11 @@ impl Desktop {
                 self.tasks
                     .borrow()
                     .iter()
-                    .find(|t| t.partition_id == r.partition_id && task_group(t) < 3)
+                    .find(|t| {
+                        t.partition_id == r.partition_id
+                            && task_group(t) < 3
+                            && !is_brief_sync(t, stashfinder_core::assets::now())
+                    })
                     .map_or_else(
                         || {
                             if self
@@ -482,7 +482,7 @@ impl Desktop {
         }
     }
     pub(super) fn asset_index_badge(&self, row: usize) -> (String, inspector::BadgeTone) {
-        let label = self.asset_cell(row, 6);
+        let label = self.asset_cell(row, 2);
         let tone = match label.as_str() {
             "进行中" | "等待执行" => inspector::BadgeTone::Accent,
             "已暂停" | "等待接入或恢复" | "等待确认" => inspector::BadgeTone::Warning,
@@ -548,32 +548,36 @@ impl Desktop {
             }
         } else {
             model.title = "索引任务概览".into();
-            model.subtitle = Some("选择任务可查看阶段、时间和错误详情。".into());
             if let Some(enabled) = automatic {
                 let tasks = self.tasks.borrow();
                 let partition = self.task_partition.borrow();
                 let in_scope = |id: &str| partition.as_deref().is_none_or(|p| p == id);
+                let now = stashfinder_core::assets::now();
                 let running = tasks
                     .iter()
-                    .filter(|t| in_scope(&t.partition_id) && t.state == "running")
+                    .filter(|t| {
+                        in_scope(&t.partition_id) && t.state == "running" && !is_brief_sync(t, now)
+                    })
                     .count();
-                let attention = task_counts(&tasks, partition.as_deref())[2];
                 let paused = self
                     .task_indexes
                     .borrow()
                     .iter()
                     .filter(|p| p.paused && in_scope(&p.partition_id))
                     .count();
-                model.fields = vec![
-                    (
-                        "自动更新".into(),
-                        if enabled { "已开启" } else { "已关闭" }.into(),
-                    ),
-                    ("运行中".into(), running.to_string()),
-                    ("需处理".into(), attention.to_string()),
-                    ("已暂停分区".into(), paused.to_string()),
-                ];
+                model.subtitle = Some(
+                    if enabled {
+                        "自动更新已开启"
+                    } else {
+                        "自动更新已关闭"
+                    }
+                    .into(),
+                );
+                if running > 0 {
+                    model.fields.push(("运行中".into(), running.to_string()));
+                }
                 if paused > 0 {
+                    model.fields.push(("已暂停分区".into(), paused.to_string()));
                     model.actions.push(action(RESUME, "继续分区…", true));
                 }
             }
@@ -635,40 +639,9 @@ impl Desktop {
                 warnings.push(format!("设备读取失败：{e}（按 F5 重试）"));
             }
             return inspector::InspectorModel {
-                title: "已登记存储概览".into(),
-                subtitle: Some(format!(
-                    "已登记 {} 个分区 · 涉及 {} 块物理硬盘",
-                    snapshot.assets.len(),
-                    disks
-                )),
-                badge: Some((
-                    if snapshot.error.is_some() {
-                        "设备读取异常".into()
-                    } else if snapshot.assets.is_empty() {
-                        "尚未登记分区".into()
-                    } else {
-                        "就绪".into()
-                    },
-                    if snapshot.error.is_some() {
-                        inspector::BadgeTone::Danger
-                    } else if snapshot.assets.is_empty() {
-                        inspector::BadgeTone::Muted
-                    } else {
-                        inspector::BadgeTone::Success
-                    },
-                )),
-                capacity: None,
-                thumbnail_caption: None,
-                fields: vec![(
-                    "使用提示".into(),
-                    if snapshot.assets.is_empty() {
-                        "点击上方「登记分区」选择需要纳入目录管理的硬盘分区。".into()
-                    } else {
-                        "选中分区可查看详情与容量；双击直接浏览目录，右键管理索引。".into()
-                    },
-                )],
+                title: "存储概览".into(),
+                subtitle: Some(format!("{disks} 块物理硬盘")),
                 warnings,
-                copy_path: None,
                 actions: if snapshot.assets.is_empty() {
                     vec![inspector::InspectorAction {
                         command_id: REGISTER,
@@ -682,6 +655,7 @@ impl Desktop {
                         enabled: true,
                     }]
                 },
+                ..Default::default()
             };
         };
         let r = &asset.registration;
@@ -710,10 +684,9 @@ impl Desktop {
                 ratio: (used as f64 / c.total as f64).clamp(0.0, 1.0) as f32,
                 primary: format!("已用 {} / 共 {}", bytes(used), bytes(c.total)),
                 detail: format!(
-                    "剩余 {}（{:.1}%）· 采样于 {}",
+                    "可用 {}（{:.1}%）",
                     bytes(c.free),
-                    c.free as f64 / c.total as f64 * 100.0,
-                    date(Some(c.sampled_at))
+                    c.free as f64 / c.total as f64 * 100.0
                 ),
             }
         });
@@ -738,8 +711,15 @@ impl Desktop {
                     mounts
                 },
             ),
-            ("上次在线".into(), date(r.last_seen)),
         ];
+        if asset.connection != "online" {
+            fields.push(("上次在线".into(), date(r.last_seen)));
+        }
+        if let Some(c) = &o.capacity
+            && asset.connection != "online"
+        {
+            fields.push(("容量采样".into(), date(Some(c.sampled_at))));
+        }
         if let Some(index) = self
             .task_indexes
             .borrow()
@@ -751,11 +731,7 @@ impl Desktop {
                 idx_text.push_str("（自动更新已暂停）");
             }
             fields.push(("最近索引".into(), idx_text));
-            fields.push(("最近增量".into(), date(index.incremental_at)));
-            fields.push(("完整扫描".into(), date(index.full_at)));
         }
-        fields.push(("分区 ID".into(), r.partition_id.clone()));
-        fields.push(("文件系统 ID".into(), r.filesystem_id.clone()));
         let warnings = [asset.error.clone(), asset.capacity_error.clone()]
             .into_iter()
             .flatten()
@@ -783,9 +759,9 @@ impl Desktop {
                     enabled: can_index,
                 },
                 inspector::InspectorAction {
-                    command_id: ANALYZE,
-                    label: "分析文件",
-                    enabled: r.state == "ready",
+                    command_id: ASSET_DETAILS,
+                    label: "更多详情",
+                    enabled: true,
                 },
             ],
         }
@@ -883,9 +859,7 @@ impl Desktop {
             0 => self.asset_name(&task.partition_id),
             1 => task_label(task).into(),
             2 => task_state(task).into(),
-            3 => task.phase.as_deref().map(phase).unwrap_or("—").into(),
-            4 => date(Some(task.updated)),
-            5 => task.error.clone().unwrap_or_default(),
+            3 => date(Some(task.updated)),
             _ => "".into(),
         }
     }
@@ -1298,7 +1272,7 @@ impl Desktop {
             app.asset_command_finished(result)
         });
     }
-    fn selected_volume_for_command(&self) -> Option<Asset> {
+    pub(super) fn selected_volume_for_command(&self) -> Option<Asset> {
         if let Some(asset) = self.selected_asset() {
             return Some(asset);
         }
@@ -1375,6 +1349,27 @@ impl Desktop {
                 if matches!(self.tabs.borrow().active().pane, Page::Tasks) {
                     self.task_filter.set(id - TASK_GROUP_FIRST);
                     self.present_tasks();
+                }
+            }
+            ASSET_DETAILS => {
+                if let Some(asset) = self.selected_asset() {
+                    let r = &asset.registration;
+                    let o = &r.observation;
+                    let indexes = self.task_indexes.borrow();
+                    let index = indexes.iter().find(|p| p.partition_id == r.partition_id);
+                    let details = format!(
+                        "{}\n{}\n\n上次在线　{}\n容量采样　{}\n完整扫描　{}\n最近增量　{}\n\n分区 ID　{}\n文件系统 ID　{}",
+                        r.name,
+                        disk_label(o.model.as_deref(), o.disk_bytes, &r.disk_id),
+                        date(r.last_seen),
+                        date(o.capacity.as_ref().map(|c| c.sampled_at)),
+                        date(index.and_then(|p| p.full_at)),
+                        date(index.and_then(|p| p.incremental_at)),
+                        r.partition_id,
+                        r.filesystem_id,
+                    );
+                    drop(indexes);
+                    info(self.hwnd, "分区详情", &details);
                 }
             }
             RENAME | REMOVE | RETRY_ASSET | INDEX | TASK_CHOOSE => {

@@ -13,6 +13,23 @@ use windows::Win32::Graphics::Gdi::{
     HFONT, PAINTSTRUCT, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 
+fn update_log_scrollbar(edit: HWND) {
+    let mut info = SCROLLINFO {
+        cbSize: size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_RANGE | SIF_PAGE,
+        ..Default::default()
+    };
+    // SAFETY: This read-only multiline edit belongs to the dialog on the current thread.
+    unsafe {
+        // A hidden Win32 edit scrollbar retains its old range after WM_SETTEXT.
+        let _ = ShowScrollBar(edit, SB_VERT, true);
+        if GetScrollInfo(edit, SB_VERT, &mut info).is_ok() {
+            let overflow = info.nMax - info.nMin >= info.nPage as i32;
+            let _ = ShowScrollBar(edit, SB_VERT, overflow);
+        }
+    }
+}
+
 // Shared control IDs for the unified Settings modal.
 pub(super) const SETTINGS_NAV_ID: usize = 10;
 const S_GEN_INCLUDE_PATH: usize = 100;
@@ -155,34 +172,45 @@ fn blank_template() -> DialogTemplate {
     )
 }
 
-fn size_and_center_dialog(hwnd: HWND, logical_w: i32, logical_h: i32) -> (u32, i32, i32) {
+pub(super) fn size_and_center_dialog(
+    hwnd: HWND,
+    logical_w: i32,
+    logical_h: i32,
+) -> (u32, i32, i32) {
     // SAFETY: Queries the live modal dialog's DPI and centers it over its owner window.
     unsafe {
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let cw = logical_w * dpi as i32 / 96;
-        let ch = logical_h * dpi as i32 / 96;
-        let mut frame = RECT {
-            left: 0,
-            top: 0,
-            right: cw,
-            bottom: ch,
-        };
+        let mut frame = RECT::default();
         let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
         let ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
         let _ = AdjustWindowRectExForDpi(&mut frame, style, false, ex, dpi);
-        let win_w = frame.right - frame.left;
-        let win_h = frame.bottom - frame.top;
-        let mut x = 100;
-        let mut y = 80;
-        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
-            let mut own = RECT::default();
-            if GetWindowRect(owner, &mut own).is_ok() {
-                x = own.left + ((own.right - own.left) - win_w) / 2;
-                y = own.top + ((own.bottom - own.top) - win_h) / 2;
-            }
+        let border_w = frame.right - frame.left;
+        let border_h = frame.bottom - frame.top;
+        let mut owner = RECT::default();
+        let _ = GetWindowRect(GetWindow(hwnd, GW_OWNER).unwrap_or(hwnd), &mut owner);
+        let work = monitor_info(MonitorFromRect(&owner, MONITOR_DEFAULTTONEAREST))
+            .map(|monitor| monitor.rcWork);
+        let mut scale = dpi as i32;
+        if let Some(area) = work {
+            scale = scale
+                .min((area.right - area.left - border_w) * 96 / logical_w)
+                .min((area.bottom - area.top - border_h) * 96 / logical_h);
         }
-        let _ = SetWindowPos(hwnd, None, x.max(16), y.max(16), win_w, win_h, SWP_NOZORDER);
-        (dpi, cw, ch)
+        let cw = logical_w * scale / 96;
+        let ch = logical_h * scale / 96;
+        let win_w = cw + border_w;
+        let win_h = ch + border_h;
+        let left = owner.left + (owner.right - owner.left - win_w) / 2;
+        let top = owner.top + (owner.bottom - owner.top - win_h) / 2;
+        let desired = RECT {
+            left,
+            top,
+            right: left + win_w,
+            bottom: top + win_h,
+        };
+        let rect = work.map_or(desired, |area| clamp_window_rect(desired, area, 0, 0));
+        let _ = SetWindowPos(hwnd, None, rect.left, rect.top, win_w, win_h, SWP_NOZORDER);
+        (scale as u32, cw, ch)
     }
 }
 
@@ -276,6 +304,7 @@ struct SettingsDialog<'a> {
     filter_choices: Vec<(Option<String>, String)>,
     font: HFONT,
     title_font: HFONT,
+    dpi: i32,
     nav_width: i32,
     footer_top: i32,
     colors: Cell<Option<(Appearance, Palette)>>,
@@ -303,6 +332,7 @@ impl Desktop {
             filter_choices: vec![],
             font: HFONT::default(),
             title_font: HFONT::default(),
+            dpi: 96,
             nav_width: 0,
             footer_top: 0,
             colors: Cell::default(),
@@ -437,7 +467,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, w: WPARAM, l: 
                     let dis = &*(l.0 as *const DRAWITEMSTRUCT);
                     let index = dis.itemID as usize;
                     if let Some(&label) = SETTINGS_PAGES.get(index) {
-                        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+                        let dpi = dlg.dpi;
                         let px = |n: i32| n * dpi / 96;
                         let p = dlg.app.theme.borrow().palette;
                         let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
@@ -726,6 +756,7 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
         }
     };
     let font = dlg.font;
+    dlg.dpi = dpi as i32;
     dlg.nav_width = px(174);
     dlg.footer_top = ch - px(52);
 
@@ -791,25 +822,19 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
             Ok(h)
         };
         let p0 = &mut dlg.pages[0];
-        p0.push(add_chk(S_GEN_INCLUDE_PATH, "搜索默认包含完整路径")?);
-        p0.push(add_chk(S_GEN_ONLINE_ONLY, "新搜索默认仅显示在线分区")?);
-        p0.push(add_chk(S_GEN_HISTORY, "新搜索默认包含历史记录")?);
-        p0.push(add_chk(S_GEN_STATUS, "显示底部状态栏")?);
+        p0.push(add_chk(S_GEN_INCLUDE_PATH, "搜索时匹配完整路径")?);
+        p0.push(add_chk(S_GEN_ONLINE_ONLY, "新搜索仅显示在线分区")?);
+        p0.push(add_chk(S_GEN_HISTORY, "新搜索包含历史记录")?);
+        p0.push(add_chk(S_GEN_STATUS, "显示状态栏")?);
         p0.push(add_chk(S_GEN_RESTORE, "启动时恢复上次的浏览标签和位置")?);
-        p0.push(add_chk(
-            S_GEN_NATIVE_MENU,
-            "在线文件直接弹出 Windows 原生右键菜单",
-        )?);
-        p0.push(add_chk(
-            S_GEN_PREVIEW,
-            "新标签页默认显示右侧详情与预览窗格",
-        )?);
+        p0.push(add_chk(S_GEN_NATIVE_MENU, "在线文件使用 Windows 右键菜单")?);
+        p0.push(add_chk(S_GEN_PREVIEW, "新标签页显示预览窗格")?);
         y += px(8);
         p0.push(make_ctrl(
             hwnd,
             0,
             w!("STATIC"),
-            "浏览与新搜索默认筛选",
+            "搜索与浏览默认筛选",
             0,
             font,
             rx,
@@ -829,12 +854,11 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
             rw - px(174),
             px(200),
         )?;
-        send(flt_cb, CB_SETITEMHEIGHT, usize::MAX, px(22) as isize);
         p0.push(flt_cb);
         let layout_names: Vec<String> = dialogs::LAYOUTS.iter().map(|(_, s)| (*s).into()).collect();
         let theme_names = THEMES.iter().map(|(_, s)| (*s).into()).collect();
         for (id, label, options) in [
-            (S_GEN_VIEW, "新标签页默认视图布局", layout_names),
+            (S_GEN_VIEW, "新标签页视图", layout_names),
             (S_GEN_THEME, "界面主题", theme_names),
         ] {
             y += px(36);
@@ -862,7 +886,6 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
                 rw - px(174),
                 px(160),
             )?;
-            send(combo, CB_SETITEMHEIGHT, usize::MAX, px(22) as isize);
             combo_fill(combo, &options, 0);
             p0.push(combo);
         }
@@ -1056,7 +1079,7 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
             hwnd,
             S_SYNC_AUTO,
             w!("BUTTON"),
-            "自动更新已登记分区的索引（USN 日志与目录变更监控）",
+            "自动更新已登记分区的索引",
             WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
             font,
             rx,
@@ -1067,7 +1090,7 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
         let note_text = match &dlg.auto_initial {
             Ok(enabled) => {
                 check(auto_chk, *enabled);
-                "开启后，已登记的在线分区会在文件变化时自动增量更新；关闭后仍可手动触发索引和搜索已有记录。".to_owned()
+                "关闭后仍可手动更新索引、搜索已有记录。".to_owned()
             }
             Err(err) => {
                 enable(auto_chk, false);
@@ -1134,7 +1157,7 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
             rx + px(126),
             y,
             px(130),
-            px(26),
+            px(28),
         )?;
         let unl = make_ctrl(
             hwnd,
@@ -1235,7 +1258,7 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
             rx + px(126),
             y,
             rw - px(126),
-            px(26),
+            px(28),
         )?;
         enable(exts, ok);
         p5.push(exts);
@@ -1272,6 +1295,7 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
             rw,
             text_h,
         )?;
+        update_log_scrollbar(info_box);
         dlg.pages[6].push(info_box);
         if dlg.app.tray {
             let exit_btn = make_ctrl(
@@ -1292,7 +1316,7 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
 
     // Footer buttons (`确定` + `取消`).
     let btn_w = px(92);
-    let btn_h = px(30);
+    let btn_h = px(28);
     let btn_y = dlg.footer_top + (ch - dlg.footer_top - btn_h) / 2;
     let _ok = make_ctrl(
         hwnd,
@@ -1301,7 +1325,7 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
         "确定",
         WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
         font,
-        cw - px(18) - 2 * btn_w - px(8),
+        cw - px(22) - 2 * btn_w - px(8),
         btn_y,
         btn_w,
         btn_h,
@@ -1313,7 +1337,7 @@ fn init_settings_dialog(hwnd: HWND, dlg: &mut SettingsDialog<'_>) -> Result<()> 
         "取消",
         WS_TABSTOP.0,
         font,
-        cw - px(18) - btn_w,
+        cw - px(22) - btn_w,
         btn_y,
         btn_w,
         btn_h,
@@ -1347,6 +1371,10 @@ fn apply_settings_theme(hwnd: HWND, dlg: &SettingsDialog<'_>) {
         while let Ok(control) = child {
             match GetDlgCtrlID(control) as usize {
                 S_CAT_LIST | S_KEY_LIST | S_PRE_LIST => apply_list_theme(control, appearance, p),
+                S_GEN_FILTER | S_GEN_VIEW | S_GEN_THEME => {
+                    apply_control_theme(control, appearance);
+                    align_combo(control, 28 * dlg.dpi / 96);
+                }
                 _ => apply_control_theme(control, appearance),
             }
             child = GetWindow(control, GW_HWNDNEXT);
@@ -2057,7 +2085,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         },
     );
     let has_search = modal.options.is_some();
-    let (dpi, cw, ch) = size_and_center_dialog(hwnd, 592, if has_search { 488 } else { 338 });
+    let (dpi, cw, ch) = size_and_center_dialog(hwnd, 592, if has_search { 478 } else { 328 });
     let px = |n: i32| n * dpi as i32 / 96;
     let font = create_message_font(dpi);
     modal.font = font;
@@ -2086,10 +2114,16 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         font,
         pad + px(76),
         y,
-        px(240),
+        cw - 2 * pad
+            - px(76)
+            - if modal.allow_save_preset {
+                px(196)
+            } else {
+                px(88)
+            },
         px(200),
     )?;
-    send(preset_cb, CB_SETITEMHEIGHT, usize::MAX, px(22) as isize);
+    align_combo(preset_cb, px(28));
     let mut preset_names = vec!["当前自定义条件".into()];
     preset_names.extend(modal.presets.iter().map(|(_, n, _)| n.clone()));
     combo_fill(preset_cb, &preset_names, 0);
@@ -2104,7 +2138,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
             cw - pad - px(188),
             y,
             px(102),
-            px(26),
+            px(28),
         )?;
     }
     make_ctrl(
@@ -2117,12 +2151,12 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         cw - pad - px(80),
         y,
         px(80),
-        px(26),
+        px(28),
     )?;
     y += px(38);
 
     // Group 1: File conditions.
-    let g1_h = px(220);
+    let g1_h = px(210);
     make_ctrl(
         hwnd,
         0,
@@ -2137,7 +2171,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
     )?;
     let gx = pad + px(14);
     let col2 = pad + (cw - 2 * pad) / 2 + px(6);
-    let lw = px(92);
+    let lw = px(80);
     let fw = (cw - 2 * pad) / 2 - lw - px(24);
     let mut gy = y + px(24);
 
@@ -2165,7 +2199,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         fw,
         px(160),
     )?;
-    send(kind_cb, CB_SETITEMHEIGHT, usize::MAX, px(22) as isize);
+    align_combo(kind_cb, px(28));
     combo_fill(
         kind_cb,
         &["不限", "仅文件", "仅文件夹", "同时保留文件夹"].map(str::to_string),
@@ -2194,7 +2228,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         col2 + lw,
         gy,
         fw,
-        px(25),
+        px(28),
     )?;
     gy += px(34);
 
@@ -2220,7 +2254,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         gx + lw,
         gy,
         fw,
-        px(25),
+        px(28),
     )?;
     for (i, (id, label)) in [(F_CATEGORIES, "分类多选…"), (F_DATES, "常用日期…")]
         .into_iter()
@@ -2236,7 +2270,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
             col2 + i as i32 * px(132),
             gy,
             px(122),
-            px(26),
+            px(28),
         )?;
     }
     gy += px(34);
@@ -2263,7 +2297,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         gx + lw,
         gy,
         fw,
-        px(25),
+        px(28),
     )?;
     make_ctrl(
         hwnd,
@@ -2287,7 +2321,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         col2 + lw,
         gy,
         fw,
-        px(25),
+        px(28),
     )?;
     gy += px(34);
 
@@ -2313,7 +2347,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         gx + lw,
         gy,
         fw,
-        px(25),
+        px(28),
     )?;
     send(mmin, EM_SETCUEBANNER, 1, w!("YYYY-MM-DD").as_ptr() as isize);
     make_ctrl(
@@ -2338,7 +2372,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         col2 + lw,
         gy,
         fw,
-        px(25),
+        px(28),
     )?;
     send(mmax, EM_SETCUEBANNER, 1, w!("YYYY-MM-DD").as_ptr() as isize);
     gy += px(34);
@@ -2365,7 +2399,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         gx + lw,
         gy,
         fw,
-        px(25),
+        px(28),
     )?;
     send(cmin, EM_SETCUEBANNER, 1, w!("YYYY-MM-DD").as_ptr() as isize);
     make_ctrl(
@@ -2390,7 +2424,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
         col2 + lw,
         gy,
         fw,
-        px(25),
+        px(28),
     )?;
     send(cmax, EM_SETCUEBANNER, 1, w!("YYYY-MM-DD").as_ptr() as isize);
 
@@ -2409,7 +2443,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
             hwnd,
             0,
             w!("BUTTON"),
-            "搜索匹配、查重与排序",
+            "匹配、查重与排序",
             BS_GROUPBOX as u32,
             font,
             pad,
@@ -2442,7 +2476,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
             fw,
             px(180),
         )?;
-        send(match_cb, CB_SETITEMHEIGHT, usize::MAX, px(22) as isize);
+        align_combo(match_cb, px(28));
         let match_sel = dialogs::MATCHES
             .iter()
             .position(|(m, _)| *m == opts.mode)
@@ -2480,7 +2514,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
             fw,
             px(180),
         )?;
-        send(dup_cb, CB_SETITEMHEIGHT, usize::MAX, px(22) as isize);
+        align_combo(dup_cb, px(28));
         let dup_sel = dialogs::DUPLICATES
             .iter()
             .position(|(d, _)| *d == opts.duplicate.as_slice())
@@ -2519,7 +2553,7 @@ fn init_filter_modal(hwnd: HWND, modal: &mut FilterModal<'_>) -> Result<()> {
             fw,
             px(200),
         )?;
-        send(sort_cb, CB_SETITEMHEIGHT, usize::MAX, px(22) as isize);
+        align_combo(sort_cb, px(28));
         let sort_sel = dialogs::SORTS
             .iter()
             .position(|(s, _)| *s == opts.sort)
@@ -3014,6 +3048,7 @@ impl ActivityDialog<'_> {
                     }
                 }
                 set_text(details, &lines.join("\r\n"));
+                update_log_scrollbar(details);
             }
         }
         Ok(())

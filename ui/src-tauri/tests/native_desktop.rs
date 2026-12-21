@@ -73,6 +73,27 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
 
         // Phase 1 checks: modern DPI font (not legacy DEFAULT_GUI_FONT), native multi-part status bar, splitters.
         let list = GetDlgItem(Some(window), 230).expect("main list view");
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(window) as i32;
+        let resize = |width, height| {
+            SetWindowPos(
+                window,
+                None,
+                0,
+                0,
+                width * dpi / 96,
+                height * dpi / 96,
+                SWP_NOMOVE | SWP_NOZORDER,
+            )
+            .unwrap();
+        };
+        let fits_list = || assert_eq!(GetWindowLongW(list, GWL_STYLE) as u32 & WS_HSCROLL.0, 0);
+        resize(960, 600);
+        fits_list();
+        let menu = GetMenu(window);
+        let library = GetSubMenu(menu, 5);
+        for id in [211, 227, 203, 681] {
+            assert_ne!(GetMenuState(library, id, MF_BYCOMMAND), u32::MAX);
+        }
         let list_font = SendMessageW(list, WM_GETFONT, None, None).0;
         assert_ne!(list_font, 0, "list view should have an explicit font");
         assert_ne!(
@@ -136,6 +157,29 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         command(202); // Close at the overview.
         assert_eq!(count(), 0);
 
+        // Resizing task columns can synchronously paint while the previous page still owns rows.
+        if SendMessageW(
+            list,
+            windows::Win32::UI::Controls::LVM_GETITEMCOUNT,
+            None,
+            None,
+        )
+        .0 > 0
+        {
+            SendMessageW(list, WM_KEYDOWN, Some(WPARAM(0x24)), None);
+            let file_menu = GetSubMenu(menu, 0);
+            SendMessageW(
+                window,
+                WM_INITMENUPOPUP,
+                Some(WPARAM(file_menu.0 as usize)),
+                None,
+            );
+            assert_eq!(GetMenuState(file_menu, 240, MF_BYCOMMAND) & MF_GRAYED.0, 0);
+            command(203);
+            assert!(IsWindow(Some(window)).as_bool());
+            command(202);
+        }
+
         // Browse page: single-row Explorer bar (nav + breadcrumbs + search + filter) + visible tree splitter.
         command(200); // New browse tab.
         assert!(!is_overview());
@@ -165,6 +209,7 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         assert!(rect(query).top >= rect(crumbs).top && rect(query).bottom <= rect(crumbs).bottom);
 
         command(201); // New search tab.
+        fits_list();
         let scope = GetDlgItem(Some(window), 222).expect("search scope");
         let submit = GetDlgItem(Some(window), 219).unwrap();
         assert!(IsWindowVisible(scope).as_bool());
@@ -197,6 +242,15 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         assert!(IsWindowVisible(history).as_bool() && IsWindowVisible(task_partition).as_bool());
         assert_eq!(rect(history).top, rect(task_cancel).top);
         assert!((rect(history).top - rect(task_partition).top).abs() <= 4);
+        resize(645, 480);
+        let more = GetDlgItem(Some(window), 229).unwrap();
+        assert!(rect(history).right < rect(task_partition).left);
+        assert!(rect(task_partition).right < rect(more).left);
+        assert!(!IsWindowVisible(task_cancel).as_bool());
+        fits_list();
+        resize(960, 600);
+        assert!(rect(task_partition).right < rect(task_cancel).left);
+        fits_list();
         SendMessageW(history, BM_CLICK, None, None);
         assert_eq!(SendMessageW(history, BM_GETCHECK, None, None).0, 1);
         assert_eq!(GetLastActivePopup(window), window);
@@ -209,7 +263,11 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         let refresh = GetDlgItem(Some(progress), 405).unwrap();
         SendMessageW(refresh, BM_CLICK, None, None);
         assert_eq!(GetLastActivePopup(window), progress);
-        assert!(IsWindowVisible(GetDlgItem(Some(progress), 401).unwrap()).as_bool());
+        let log = GetDlgItem(Some(progress), 401).unwrap();
+        assert!(IsWindowVisible(log).as_bool());
+        if GetWindowTextLengthW(log) == 0 {
+            assert_eq!(GetWindowLongW(log, GWL_STYLE) as u32 & WS_VSCROLL.0, 0);
+        }
         SendMessageW(
             progress,
             WM_COMMAND,
@@ -233,6 +291,13 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         let reset = GetDlgItem(Some(dialog), 107).expect("restore general defaults");
         assert_eq!(SendMessageW(theme, CB_GETCOUNT, None, None).0, 3);
         assert!(rect(theme).bottom < rect(reset).top);
+        for id in [103, 106, 109] {
+            let field = rect(GetDlgItem(Some(dialog), id).unwrap());
+            assert_eq!(
+                field.bottom - field.top,
+                rect(reset).bottom - rect(reset).top
+            );
+        }
         SendMessageW(theme, CB_SETCURSEL, Some(WPARAM(2)), None);
         SendMessageW(reset, BM_CLICK, None, None);
         assert_eq!(SendMessageW(restore, BM_GETCHECK, None, None).0, 0);
@@ -261,6 +326,9 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         let ext_edit = GetDlgItem(Some(filter_dlg), 204).expect("filter extensions edit");
         let match_combo = GetDlgItem(Some(filter_dlg), 213).expect("search match mode combo");
         assert!(IsWindowVisible(ext_edit).as_bool() && IsWindowVisible(match_combo).as_bool());
+        let kind = rect(GetDlgItem(Some(filter_dlg), 203).unwrap());
+        let ext = rect(ext_edit);
+        assert_eq!((kind.top, kind.bottom), (ext.top, ext.bottom));
         PostMessageW(
             Some(filter_dlg),
             WM_COMMAND,

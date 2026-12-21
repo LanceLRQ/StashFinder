@@ -712,7 +712,14 @@ fn paint_inspector_content(app: &Desktop, dc: HDC, rect: RECT) {
         draw_line(dc, pad_x, y, pad_x + inner_w, y, p.border);
         y += px(10);
         for (k, v) in &model.fields {
-            let kh = px(16);
+            let offset = if inner_w >= px(232)
+                && chrome::measure_text(dc, theme.regular, v) <= inner_w - px(82)
+            {
+                px(82)
+            } else {
+                0
+            };
+            let kh = px(18);
             draw_wrapped(
                 dc,
                 theme.small,
@@ -725,21 +732,23 @@ fn paint_inspector_content(app: &Desktop, dc: HDC, rect: RECT) {
                 },
                 p.text_muted,
             );
-            y += kh + px(1);
-            let vh = measure_wrapped(dc, theme.regular, v, inner_w).max(px(18));
+            if offset == 0 {
+                y += kh + px(1);
+            }
+            let vh = measure_wrapped(dc, theme.regular, v, inner_w - offset).max(px(18));
             draw_wrapped(
                 dc,
                 theme.regular,
                 v,
                 RECT {
-                    left: pad_x,
+                    left: pad_x + offset,
                     top: y,
                     right: pad_x + inner_w,
                     bottom: y + vh,
                 },
                 p.text,
             );
-            y += vh + px(10);
+            y += vh + px(8);
         }
     }
 
@@ -842,7 +851,7 @@ impl Desktop {
             let col = cd.iSubItem.max(0) as usize;
             let is_overview = matches!(self.tabs.borrow().active().pane, Page::Overview);
             let is_tasks = matches!(self.tabs.borrow().active().pane, Page::Tasks);
-            if is_overview && matches!(col, 4..=6) {
+            if is_overview && matches!(col, 1..=3) {
                 let Some(sub_rect) = subitem_rect(self.list, row, col as i32) else {
                     return Some(CDRF_DODEFAULT as isize);
                 };
@@ -850,17 +859,17 @@ impl Desktop {
                     & LVIS_SELECTED.0 as isize
                     != 0;
                 match col {
-                    4 => {
+                    1 => {
                         let (label, tone) = self.asset_connection_badge(row);
                         paint_status_cell(self, cd.nmcd.hdc, sub_rect, &label, tone, selected);
                         return Some(CDRF_SKIPDEFAULT as isize);
                     }
-                    5 => {
+                    3 => {
                         let (label, ratio) = self.asset_capacity_cell(row);
                         paint_capacity_cell(self, cd.nmcd.hdc, sub_rect, &label, ratio, selected);
                         return Some(CDRF_SKIPDEFAULT as isize);
                     }
-                    6 => {
+                    2 => {
                         let (label, tone) = self.asset_index_badge(row);
                         paint_status_cell(self, cd.nmcd.hdc, sub_rect, &label, tone, selected);
                         return Some(CDRF_SKIPDEFAULT as isize);
@@ -978,6 +987,10 @@ fn paint_status_cell(
             p.content_bg
         },
     );
+    // Column resizing can request a paint before the new page has populated its rows.
+    if label.is_empty() {
+        return;
+    }
     let (_, fg) = badge_colors(p, tone);
     let cy = (rect.top + rect.bottom) / 2;
     draw_dot(dc, rect.left + px(10), cy, px(3), fg);
@@ -1031,6 +1044,9 @@ fn paint_capacity_cell(
             p.content_bg
         },
     );
+    if label.is_empty() {
+        return;
+    }
     let pad = px(6);
     if let Some(ratio) = ratio {
         let bar_w = px(44).min(((rect.right - rect.left) / 3).max(px(24)));

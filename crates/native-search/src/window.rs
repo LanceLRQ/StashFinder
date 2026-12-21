@@ -105,6 +105,7 @@ struct Window {
     browse_task: RefCell<Option<JoinHandle<()>>>,
     font: Cell<HFONT>,
     dpi: Cell<u32>,
+    path_width: Cell<i32>,
     endpoint: Endpoint,
     runtime: Handle,
     requests: watch::Sender<Option<View>>,
@@ -355,6 +356,7 @@ pub(super) fn run(endpoint: Endpoint, initial: Option<Location>) -> Result<()> {
             scroll_posted: Cell::new(false),
             font: Cell::new(HFONT::default()),
             dpi: Cell::new(GetDpiForWindow(hwnd)),
+            path_width: Cell::new(0),
             page: RefCell::new(None),
             file_task: RefCell::new(None),
         });
@@ -733,6 +735,10 @@ impl Window {
                         Location::Tasks => browsing::TASK_COLUMNS,
                         Location::Folder { .. } => browsing::FOLDER_COLUMNS,
                     });
+            if resize && self.browser.borrow().is_none() {
+                self.path_width
+                    .set(COLUMNS[1].1 * self.dpi.get() as i32 / 96);
+            }
             for (i, (name, width, sort)) in columns.iter().enumerate() {
                 let title = if *sort == Some(self.sort.get()) {
                     format!("{name} {}", if self.descending.get() { "▼" } else { "▲" })
@@ -842,6 +848,30 @@ impl Window {
                 let _ = MoveWindow(self.edit, gap, gap, width, px(29), true);
             }
             let _ = MoveWindow(self.list, gap, top, width, bottom - top, true);
+            if !browsing {
+                let current =
+                    SendMessageW(self.list, LVM_GETCOLUMNWIDTH, Some(WPARAM(1)), None).0 as i32;
+                // Leave a manually resized path column alone.
+                if current == self.path_width.get() {
+                    let fixed: i32 = COLUMNS
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != 1)
+                        .map(|(_, (_, width, _))| px(*width))
+                        .sum();
+                    let scrollbar = GetSystemMetricsForDpi(SM_CXVSCROLL, self.dpi.get());
+                    let path = (width - fixed - scrollbar - px(4)).clamp(px(145), px(COLUMNS[1].1));
+                    if current != path {
+                        self.path_width.set(path);
+                        SendMessageW(
+                            self.list,
+                            LVM_SETCOLUMNWIDTH,
+                            Some(WPARAM(1)),
+                            Some(LPARAM(path as isize)),
+                        );
+                    }
+                }
+            }
             let status_width = if folders {
                 (width - 2 * button - 2 * gap).max(0)
             } else {
@@ -1163,6 +1193,7 @@ mod tests {
             let list = GetDlgItem(Some(hwnd), 2).unwrap();
             let mut rect = RECT::default();
             GetWindowRect(hwnd, &mut rect).unwrap();
+            rect.right = rect.left + 904;
             let mut sizes = Vec::new();
             for dpi in [96, 144, 192] {
                 SendMessageW(
@@ -1173,6 +1204,9 @@ mod tests {
                 );
                 let mut edit_rect = RECT::default();
                 GetWindowRect(edit, &mut edit_rect).unwrap();
+                if dpi == 96 {
+                    assert_eq!(GetWindowLongW(list, GWL_STYLE) as u32 & WS_HSCROLL.0, 0);
+                }
                 sizes.push((
                     edit_rect.bottom - edit_rect.top,
                     SendMessageW(list, LVM_GETCOLUMNWIDTH, Some(WPARAM(0)), None).0,

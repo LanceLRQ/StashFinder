@@ -64,7 +64,6 @@ pub(super) const EDIT_MENU: &[(usize, &str)] = &[
     (RENAME, "重命名\tF2"),
     (RECYCLE, "删除\tDelete"),
     (DELETE, "永久删除\tShift+Delete"),
-    (PROPERTIES, "属性\tAlt+Enter"),
 ];
 pub(super) const FILE_MENU: &[(usize, &str)] = &[
     (OPEN, "打开"),
@@ -85,12 +84,12 @@ pub(super) const FILE_MENU: &[(usize, &str)] = &[
     (MORE, "更多…"),
 ];
 const FILE_COLUMNS: &[(SortField, &str, i32)] = &[
-    (SortField::Name, "名称", 222),
-    (SortField::Path, "所在目录 / 路径", 244),
-    (SortField::Partition, "分区 / 索引状态", 210),
-    (SortField::Size, "大小", 106),
-    (SortField::Type, "类型", 86),
-    (SortField::Modified, "修改时间", 153),
+    (SortField::Name, "名称", 200),
+    (SortField::Path, "路径", 234),
+    (SortField::Partition, "分区", 164),
+    (SortField::Size, "大小", 96),
+    (SortField::Type, "类型", 76),
+    (SortField::Modified, "修改时间", 144),
     (SortField::Created, "创建时间", 153),
     (SortField::Extension, "扩展名", 83),
     (SortField::Attributes, "属性", 70),
@@ -414,21 +413,13 @@ impl Desktop {
             }
             (choices, selected)
         };
-        let mut rect = RECT::default();
-        // SAFETY: The scope button is a live child of this workspace.
-        if unsafe { GetWindowRect(self.scope, &mut rect) }.is_err() {
-            return;
-        }
         let items = choices
             .iter()
             .enumerate()
             .map(|(i, (label, _))| (i + 1, label.as_str()))
             .collect::<Vec<_>>();
-        let point = POINT {
-            x: rect.left,
-            y: rect.bottom,
-        };
-        let Some(id) = self.choose_menu(&items, Some(point), selected.map(|i| i + 1)) else {
+        let Some(id) = self.choose_menu(&items, below_button(self.scope), selected.map(|i| i + 1))
+        else {
             return;
         };
         if selected == Some(id - 1) {
@@ -772,6 +763,33 @@ impl Desktop {
             self.add_column(i, title, width);
         }
     }
+    pub(super) fn fit_summary_columns(&self, tasks: bool, width: i32) {
+        let dpi = self.theme.borrow().dpi;
+        let px = |n| theme::scale_px(n, dpi);
+        // Reserve room for the vertical scroll bar before the virtual list gets its items.
+        // SAFETY: This metric query uses the workspace DPI and takes no pointers.
+        let available = width - unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) };
+        let columns = if tasks {
+            library::TASK_COLUMNS
+        } else {
+            library::ASSET_COLUMNS
+        };
+        let compact = available
+            < px(90)
+                + columns[1..]
+                    .iter()
+                    .map(|(_, width)| px(*width))
+                    .sum::<i32>();
+        let second = if compact { px(88) } else { px(columns[1].1) };
+        let third = if compact { px(108) } else { px(columns[2].1) };
+        let last = if compact { 0 } else { px(columns[3].1) };
+        let first = (available - second - third - last).clamp(px(64), px(360));
+        for (i, width) in [first, second, third, last].into_iter().enumerate() {
+            if send(self.list, LVM_GETCOLUMNWIDTH, i, 0) != width as isize {
+                send(self.list, LVM_SETCOLUMNWIDTH, i, width as isize);
+            }
+        }
+    }
     fn add_column(&self, i: usize, title: &str, width: i32) {
         let label = HSTRING::from(title);
         let column = LVCOLUMNW {
@@ -879,7 +897,7 @@ impl Desktop {
                 .collect::<Vec<_>>()
         };
         if let Some(mut values) = self.ask(
-            "详情列",
+            "选择列",
             &fields.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>(),
         ) {
             let mut columns = self.columns.borrow_mut();
@@ -2451,7 +2469,11 @@ fn cell(
         }
         Some(1) => row.path.clone(),
         Some(2) => search.map_or(String::new(), |s| {
-            let mut label = format!("{} · {}", s.partition_name, choice_label(&s.connection));
+            let mut label = s.partition_name.clone();
+            if s.connection != "online" {
+                label.push_str(" · ");
+                label.push_str(choice_label(&s.connection));
+            }
             if s.partial {
                 label.push_str(" · 部分索引");
             }

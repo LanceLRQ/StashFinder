@@ -164,6 +164,34 @@ pub(super) fn info(owner: HWND, title: &str, message: &str) {
     }
 }
 
+pub(super) fn below_button(button: HWND) -> Option<POINT> {
+    let mut rect = RECT::default();
+    // SAFETY: The toolbar button belongs to this workspace.
+    unsafe { GetWindowRect(button, &mut rect).ok()? };
+    Some(POINT {
+        x: rect.left,
+        y: rect.bottom,
+    })
+}
+
+pub(super) fn align_combo(combo: HWND, height: i32) {
+    // The closed border varies with DPI and theme. Resize only the selection field.
+    let mut rect = RECT::default();
+    // SAFETY: This reads the bounds of a live combo box.
+    if unsafe { GetWindowRect(combo, &mut rect) }.is_ok() {
+        let adjustment = height - (rect.bottom - rect.top);
+        if adjustment != 0 {
+            let item = send(combo, CB_GETITEMHEIGHT, usize::MAX, 0);
+            send(
+                combo,
+                CB_SETITEMHEIGHT,
+                usize::MAX,
+                item + adjustment as isize,
+            );
+        }
+    }
+}
+
 pub(super) fn combo_fill(hwnd: HWND, values: &[String], selected: usize) {
     send(hwnd, CB_RESETCONTENT, 0, 0);
     for value in values {
@@ -490,39 +518,12 @@ fn registration_name(list: HWND, row: usize) -> String {
 
 fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
     set_text(hwnd, form.title);
-    // SAFETY: Queries this modal dialog's live DPI and applies modern system message font.
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let fields_h: i32 = form.fields.iter().map(Field::height).sum();
+    let (dpi, content_w, client_h) =
+        super::modals::size_and_center_dialog(hwnd, 468, 74 + fields_h);
     let font = super::theme::create_message_font(dpi);
     form.font = font;
     let px = |n: i32| n * dpi as i32 / 96;
-    let content_w = px(468);
-    let total_fields_h: i32 = form.fields.iter().map(|f| px(f.height())).sum();
-    let client_h = px(20) + total_fields_h + px(54);
-    let mut frame = RECT {
-        left: 0,
-        top: 0,
-        right: content_w,
-        bottom: client_h,
-    };
-    // SAFETY: Computes outer window rect from desired client dimensions and centers over owner.
-    unsafe {
-        let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
-        let ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
-        let _ = AdjustWindowRectExForDpi(&mut frame, style, false, ex, dpi);
-        let win_w = frame.right - frame.left;
-        let win_h = frame.bottom - frame.top;
-        let mut x = 120;
-        let mut y = 120;
-        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
-            let mut own = RECT::default();
-            if GetWindowRect(owner, &mut own).is_ok() {
-                x = own.left + ((own.right - own.left) - win_w) / 2;
-                y = own.top + ((own.bottom - own.top) - win_h) / 2;
-            }
-        }
-        let _ = SetWindowPos(hwnd, None, x.max(20), y.max(20), win_w, win_h, SWP_NOZORDER);
-    }
-
     let pad = px(16);
     let label_w = px(142);
     let mut y = px(14);
@@ -539,7 +540,7 @@ fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
                     WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32,
                     false,
                 )?,
-                px(26),
+                px(28),
                 false,
             ),
             Field::Check(label, value) => {
@@ -564,7 +565,6 @@ fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
                     false,
                 )?;
                 combo_fill(control, options, *selected);
-                send(control, CB_SETITEMHEIGHT, usize::MAX, px(22) as isize);
                 (*label, control, px(200), false)
             }
             Field::Categories(rows) => {
@@ -643,7 +643,7 @@ fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
                     pad + px(80),
                     edit_y,
                     content_w - 2 * pad - px(80),
-                    px(26),
+                    px(28),
                 );
                 send(edit, EM_SETLIMITTEXT, 256, 0);
                 let flags = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
@@ -664,11 +664,14 @@ fn init_form(hwnd: HWND, form: &mut Form<'_>) -> Result<()> {
         }
         let x = if full { pad } else { pad + label_w };
         place(control, x, y, content_w - pad - x, height);
+        if matches!(field, Field::Choice(..)) {
+            align_combo(control, px(28));
+        }
         form.children.push(control);
         y += px(field.height());
     }
-    let btn_y = client_h - px(40);
-    let btn_w = px(88);
+    let btn_y = client_h - px(42);
+    let btn_w = px(92);
     let btn_h = px(28);
     let ok = child(
         hwnd,

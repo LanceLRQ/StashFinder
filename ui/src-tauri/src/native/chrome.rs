@@ -390,7 +390,7 @@ fn with_double_buffer(hwnd: HWND, paint: impl FnOnce(HDC, RECT)) {
     }
 }
 
-fn measure_text(dc: HDC, font: HFONT, label: &str) -> i32 {
+pub(super) fn measure_text(dc: HDC, font: HFONT, label: &str) -> i32 {
     if label.is_empty() {
         return 0;
     }
@@ -1311,32 +1311,36 @@ fn compute_crumb_layout(rect: RECT, dpi: i32, labels: &[String], widths: &[i32])
     let total_all: i32 =
         widths.iter().sum::<i32>() + (labels.len().saturating_sub(1) as i32) * sep_w;
     let avail = (max_right - start_x).max(0);
-    let (included, has_overflow): (Vec<usize>, bool) = if total_all <= avail || labels.len() <= 2 {
-        ((0..labels.len()).collect(), false)
-    } else {
-        let mut kept_tail = vec![labels.len() - 1];
-        let mut used = widths[0] + sep_w + ellipsis_w + sep_w + widths[labels.len() - 1];
-        for idx in (1..labels.len() - 1).rev() {
-            let add = widths[idx] + sep_w;
-            if used + add <= avail {
-                used += add;
-                kept_tail.push(idx);
-            } else {
-                break;
+    // On very narrow bars, the overflow menu provides the volume and all ancestors.
+    let (included, has_overflow): (Vec<usize>, bool) =
+        if total_all > avail && labels.len() > 1 && avail < px(112) {
+            (vec![labels.len() - 1], true)
+        } else if total_all <= avail || labels.len() <= 2 {
+            ((0..labels.len()).collect(), false)
+        } else {
+            let mut kept_tail = vec![labels.len() - 1];
+            let mut used = widths[0] + sep_w + ellipsis_w + sep_w + widths[labels.len() - 1];
+            for idx in (1..labels.len() - 1).rev() {
+                let add = widths[idx] + sep_w;
+                if used + add <= avail {
+                    used += add;
+                    kept_tail.push(idx);
+                } else {
+                    break;
+                }
             }
-        }
-        kept_tail.reverse();
-        let mut list = Vec::with_capacity(1 + kept_tail.len());
-        list.push(0);
-        list.extend(kept_tail);
-        (list, true)
-    };
+            kept_tail.reverse();
+            let mut list = Vec::with_capacity(1 + kept_tail.len());
+            list.push(0);
+            list.extend(kept_tail);
+            (list, true)
+        };
 
     let mut visible = Vec::with_capacity(included.len());
     let mut overflow = None;
     let mut x = start_x;
     for (pos, &idx) in included.iter().enumerate() {
-        if pos == 1 && has_overflow {
+        if has_overflow && (pos == 1 || included.len() == 1) {
             let r = RECT {
                 left: x,
                 top: seg_top,
@@ -1346,7 +1350,16 @@ fn compute_crumb_layout(rect: RECT, dpi: i32, labels: &[String], widths: &[i32])
             overflow = Some(r);
             x = r.right + sep_w;
         }
-        let w = widths[idx];
+        let mut w = widths[idx];
+        if idx == 0 && included.len() > 1 && total_all > avail {
+            let separators = if has_overflow {
+                2 * sep_w + ellipsis_w
+            } else {
+                sep_w
+            };
+            let reserve = widths[labels.len() - 1].min((avail - separators) * 2 / 3);
+            w = w.min(avail - separators - reserve);
+        }
         let right = (x + w).min(max_right);
         if right > x {
             visible.push((
@@ -1526,7 +1539,7 @@ fn paint_breadcrumbs(app: &Desktop, dc: HDC, rect: RECT) {
         let last_idx = labels.len().saturating_sub(1);
         let sep_w = px(14);
         for (pos, (idx, seg_rect, label)) in layout.visible.iter().enumerate() {
-            if pos == 1
+            if (pos == 1 || layout.visible.len() == 1)
                 && let Some(ov) = layout.overflow
             {
                 if hover == Some(CrumbHit::Overflow) {
@@ -2079,6 +2092,24 @@ mod tests {
         assert!(scrolled.scroll_left.unwrap().1);
         assert!(!scrolled.scroll_right.unwrap().1);
         assert_eq!(scrolled.overview, layout.overview);
+    }
+
+    #[test]
+    fn long_volume_label_does_not_hide_the_current_folder() {
+        let labels = ["long volume name", "parent", "current"].map(String::from);
+        for dpi in [96, 120, 144, 192] {
+            let rect = RECT {
+                right: 204 * dpi / 96,
+                bottom: 30 * dpi / 96,
+                ..Default::default()
+            };
+            let widths = [240, 80, 64].map(|n| n * dpi / 96);
+            let layout = compute_crumb_layout(rect, dpi, &labels, &widths);
+            let last = layout.visible.last().unwrap();
+            assert_eq!(last.0, 2);
+            assert!(last.1.left < last.1.right && last.1.right <= layout.dropdown.left);
+            assert!(layout.overflow.is_some());
+        }
     }
 
     #[test]

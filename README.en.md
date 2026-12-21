@@ -19,7 +19,7 @@ pnpm package
 
 When you first use the desktop-managed backend, choose to start it and approve the Windows administrator prompt. In the overview, open the partition registration dialog, select the partitions you want, and leave automatic initial indexing enabled. Once indexing finishes, double-click a partition to browse it, or enter a query in the overview and press Enter to search all registered partitions.
 
-Ctrl+T opens a Browse tab, Ctrl+Shift+F opens a Search tab, and Ctrl+Tab switches tabs. Choose **Tools → Tasks** to see index progress and history. Ctrl+P opens Settings. To use the web workspace, run `StashFinder.exe --web-ui`. The web entry uses the system WebView2 Runtime.
+Ctrl+T opens a Browse tab, Ctrl+Shift+F opens a Search tab, and Ctrl+Tab switches tabs. Choose **Catalog → Index tasks** to see index progress and history. Ctrl+P opens Settings. To use the web workspace, run `StashFinder.exe --web-ui`. The web entry uses the system WebView2 Runtime.
 
 ## Searching and browsing
 
@@ -41,7 +41,7 @@ Search includes both online and offline registered partitions by default. Browse
 
 StashFinder scans registered partitions in read-only mode to collect file and folder metadata. Searches read the index directly. On NTFS, StashFinder uses the USN journal for incremental updates when it is available. You can choose a directory scan when the journal is missing, or give separate consent to create a journal. For exFAT and FAT32, StashFinder scans directories, monitors changes, and checks existing records when the drive reconnects.
 
-Choose file analysis for a partition or folder to generate thumbnails ahead of time. The Tasks view in the Tools menu shows progress and the total number of files. On an online NTFS partition with a continuous USN journal index, you can also identify video files with ambiguous extensions such as `.ts` or `.dat`. This requires `ffprobe.exe` with `fd:` support on your `PATH`. The Video filter can use the saved results offline. [File analysis and thumbnail cache](docs/system-visuals.en.md)
+Choose file analysis for a partition or folder to generate thumbnails ahead of time. Choose **Tools → Analysis and thumbnail progress…** to see progress and the total number of files. On an online NTFS partition with a continuous USN journal index, you can also identify video files with ambiguous extensions such as `.ts` or `.dat`. This requires `ffprobe.exe` with `fd:` support on your `PATH`. The Video filter can use the saved results offline. [File analysis and thumbnail cache](docs/system-visuals.en.md)
 
 ## Development
 

@@ -439,9 +439,15 @@ impl Desktop {
                         (NEW_SEARCH, "新建搜索标签页\tCtrl+Shift+F"),
                         (CLOSE_TAB, "关闭标签页\tCtrl+W"),
                         (0, ""),
-                        (PICK_VOLUME, "切换浏览分区…"),
-                        (REGISTER, "登记分区…"),
+                        (files::OPEN, "打开\tEnter"),
+                        (files::OPEN_WITH, "打开方式…"),
+                        (files::BROWSE_PARENT, "浏览所在目录"),
+                        (files::LOCATE, "在资源管理器中显示"),
+                        (files::PROPERTIES, "属性\tAlt+Enter"),
+                        (0, ""),
                         (files::EXPORT, "导出搜索结果…\tCtrl+S"),
+                        (files::CANCEL_EXPORT, "取消导出"),
+                        (0, ""),
                         (EXIT, "退出\tCtrl+Q"),
                     ],
                 ),
@@ -449,22 +455,26 @@ impl Desktop {
                 (
                     "查看(&V)",
                     &[
-                        (REFRESH, "刷新当前页\tF5"),
-                        (PREVIEW, "预览窗格\tAlt+P"),
-                        (TREE, "目录树"),
-                        (BREADCRUMBS, "面包屑"),
-                        (files::DETAILS, "详情\tCtrl+Shift+6"),
-                        (files::SMALL, "缩略图（小图标）\tCtrl+Shift+4"),
-                        (files::MEDIUM, "缩略图（中图标）\tCtrl+Shift+3"),
-                        (files::LARGE, "缩略图（大图标）\tCtrl+Shift+2"),
-                        (files::COLUMNS, "详情列…"),
-                        (RESET_PANES, "恢复默认分栏和列布局"),
+                        (files::DETAILS, "详细信息\tCtrl+Shift+6"),
+                        (files::SMALL, "小图标\tCtrl+Shift+4"),
+                        (files::MEDIUM, "中图标\tCtrl+Shift+3"),
+                        (files::LARGE, "大图标\tCtrl+Shift+2"),
+                        (0, ""),
                         (files::SORT, "排序…"),
+                        (files::COLUMNS, "选择列…"),
+                        (files::FIT_COLUMNS, "自动调整列宽\tCtrl+数字键盘 +"),
+                        (0, ""),
+                        (TREE, "目录树"),
+                        (BREADCRUMBS, "地址栏"),
+                        (PREVIEW, "预览窗格\tAlt+P"),
+                        (STATUS, "状态栏"),
+                        (PIN, "窗口置顶"),
+                        (RESET_PANES, "恢复默认分栏和列布局"),
+                        (0, ""),
                         (BACK, "后退\tAlt+←"),
                         (FORWARD, "前进\tAlt+→"),
                         (UP, "上一级\tAlt+↑"),
-                        (STATUS, "显示状态栏"),
-                        (PIN, "窗口置顶"),
+                        (REFRESH, "刷新\tF5"),
                     ],
                 ),
                 (
@@ -472,13 +482,16 @@ impl Desktop {
                     &[
                         (FOCUS_SEARCH, "聚焦搜索框\tCtrl+F"),
                         (FILTER, "筛选器…"),
+                        (0, ""),
                         (files::MATCH_CASE, "区分大小写\tCtrl+I"),
                         (files::MATCH_WORD, "完整单词\tCtrl+B"),
                         (files::MATCH_PATH, "匹配路径\tCtrl+U"),
                         (files::MATCH_REGEX, "使用正则表达式\tCtrl+R"),
+                        (0, ""),
                         (files::ONLINE, "仅在线"),
                         (files::OFFLINE, "仅离线"),
                         (files::HISTORY, "包含历史记录"),
+                        (0, ""),
                         (files::QUICK_FILTER, "应用筛选预设…"),
                         (files::PRESETS, "管理筛选预设…"),
                     ],
@@ -487,14 +500,23 @@ impl Desktop {
                     "书签(&B)",
                     &[
                         (files::BOOKMARK, "添加当前搜索…\tCtrl+D"),
-                        (files::BOOKMARKS, "管理书签…"),
                         (files::OPEN_BOOKMARK, "打开书签…"),
+                        (0, ""),
+                        (files::BOOKMARKS, "管理书签…"),
                     ],
                 ),
                 (
                     "目录库(&L)",
                     &[
-                        (LIBRARY_LOCATION, "当前位置…"),
+                        (REGISTER, "登记分区…"),
+                        (PICK_VOLUME, "切换浏览分区…"),
+                        (library::ASSET_DETAILS, "分区详情…"),
+                        (REFRESH_DEVICES, "刷新设备"),
+                        (0, ""),
+                        (TASKS, "索引任务"),
+                        (library::INDEX, "索引设置…"),
+                        (0, ""),
+                        (LIBRARY_LOCATION, "目录库位置…"),
                         (LIBRARY_BACKUP, "备份目录库…"),
                         (LIBRARY_RESTORE, "从备份恢复…"),
                         (LIBRARY_MIGRATE, "迁移目录库…"),
@@ -504,14 +526,14 @@ impl Desktop {
                 (
                     "工具(&T)",
                     &[
-                        (SETTINGS, "设置…\tCtrl+P"),
-                        (TASKS, "任务"),
-                        (REFRESH_DEVICES, "刷新设备"),
                         (library::ANALYZE, "分析文件…"),
+                        (images::REBUILD_THUMBNAIL, "使用 FFmpeg 补建缩略图…"),
+                        (library::BATCH, "分析与缩略图进度…"),
+                        (0, ""),
                         (library::REPORT, "文件操作结果…"),
                         (library::CANCEL_OPERATION, "取消文件操作"),
-                        (files::CANCEL_EXPORT, "取消导出"),
-                        (images::REBUILD_THUMBNAIL, "使用 FFmpeg 补建缩略图…"),
+                        (0, ""),
+                        (SETTINGS, "设置…\tCtrl+P"),
                     ],
                 ),
                 (
@@ -803,14 +825,7 @@ impl Desktop {
         }
         theme::set_font(self.status, theme.small);
         theme::configure_tree(self.tree, theme.dpi);
-        // Align ComboBox selection box height with 30px Win11 toolbar buttons.
-        let combo_h = px(24) as isize;
-        send(
-            self.task_partition_picker,
-            CB_SETITEMHEIGHT,
-            usize::MAX,
-            combo_h,
-        );
+        align_combo(self.task_partition_picker, px(30));
     }
 
     pub(super) fn update_query_cue(&self) {
@@ -885,6 +900,14 @@ impl Desktop {
                     return Some(theme.input_brush.0 as isize);
                 }
                 return None;
+            }
+            WM_GETMINMAXINFO => {
+                let dpi = self.theme.borrow().dpi;
+                // SAFETY: Windows supplies a writable MINMAXINFO for this message.
+                let limits = unsafe { &mut *(l.0 as *mut MINMAXINFO) };
+                limits.ptMinTrackSize.x = theme::scale_px(640, dpi);
+                limits.ptMinTrackSize.y = theme::scale_px(400, dpi);
+                return Some(0);
             }
             WM_SIZE => self.layout(),
             WM_DPICHANGED => {
@@ -1160,8 +1183,10 @@ impl Desktop {
             REGISTER => self.register_partition(),
             RETRY_PAGE => self.manual_refresh(),
             GROUP_ASSETS => self.group_assets(),
-            PARTITION_ACTIONS => self.context_menu(library::ASSET_MENU, None),
-            TASK_ACTIONS => self.context_menu(library::TASK_MENU, None),
+            PARTITION_ACTIONS => {
+                self.context_menu(library::ASSET_MENU, below_button(self.partition_actions))
+            }
+            TASK_ACTIONS => self.context_menu(library::TASK_MENU, below_button(self.task_actions)),
             PICK_VOLUME => self.pick_volume(),
             BACK | FORWARD | UP | TAB_POPUP => self.navigate(id),
             FILTER => self.filter_dialog(),
@@ -1360,6 +1385,7 @@ impl Desktop {
         let dpi = self.theme.borrow().dpi as i32;
         let px = |n: i32| n * dpi / 96;
         let width = client.right;
+        let task_shortcuts = tasks && width >= px(780);
 
         // 1. Edge-to-edge unified Windows 11 tab strip (row 1).
         let tab_h = px(38);
@@ -1385,9 +1411,9 @@ impl Desktop {
             (self.partition_actions, home),
             (self.task_actions, tasks),
             (self.task_partition_picker, tasks),
-            (self.task_cancel, tasks),
-            (self.task_retry, tasks),
-            (self.task_resume, tasks),
+            (self.task_cancel, task_shortcuts),
+            (self.task_retry, task_shortcuts),
+            (self.task_resume, task_shortcuts),
             (self.back, browse),
             (self.forward, browse),
             (self.up, browse),
@@ -1490,20 +1516,17 @@ impl Desktop {
             let mut rx = width - pad_x;
             rx -= more_w;
             place(self.task_actions, rx, cy, more_w, btn_h);
-            rx -= px(4) + res_w;
-            place(self.task_resume, rx, cy, res_w, btn_h);
-            rx -= px(4) + ret_w;
-            place(self.task_retry, rx, cy, ret_w, btn_h);
-            rx -= px(4) + can_w;
-            place(self.task_cancel, rx, cy, can_w, btn_h);
+            if task_shortcuts {
+                rx -= px(4) + res_w;
+                place(self.task_resume, rx, cy, res_w, btn_h);
+                rx -= px(4) + ret_w;
+                place(self.task_retry, rx, cy, ret_w, btn_h);
+                rx -= px(4) + can_w;
+                place(self.task_cancel, rx, cy, can_w, btn_h);
+            }
             let picker_w = (rx - px(10) - lx).clamp(px(110), px(200));
-            place(
-                self.task_partition_picker,
-                lx,
-                cy + px(1),
-                picker_w,
-                px(220),
-            );
+            place(self.task_partition_picker, lx, cy, picker_w, px(220));
+            align_combo(self.task_partition_picker, btn_h);
         }
 
         let prev_query_frame = self.query_frame.replace(query_frame);
@@ -1613,6 +1636,9 @@ impl Desktop {
             (list_right - list_left).max(0),
             content_h,
         );
+        if home || tasks {
+            self.fit_summary_columns(tasks, list_right - list_left);
+        }
         let center = (list_left + list_right) / 2;
         let text_top = content_top + (content_h / 2 - px(64)).max(px(34));
         place(
@@ -1749,7 +1775,7 @@ impl Desktop {
         } else if syncing > 0 {
             format!("{syncing} 个分区同步中")
         } else {
-            format!("已登记 {count} 个分区")
+            String::new()
         };
         self.set_status_right(&summary);
     }

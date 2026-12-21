@@ -634,7 +634,7 @@ impl Desktop {
                     .into(),
                     library::date(record.indexed_at),
                 ),
-                ("完整路径".into(), record.row.path.clone()),
+                ("分区内路径".into(), record.row.path.clone()),
                 (
                     "修改时间".into(),
                     files::file_date(record.row.modified.as_deref()),

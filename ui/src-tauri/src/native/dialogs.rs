@@ -48,7 +48,7 @@ pub(super) const SORTS: &[(SortField, &str)] = &[
     (SortField::Group, "重复组"),
 ];
 pub(super) const LAYOUTS: &[(FileView, &str)] = &[
-    (FileView::Details, "详情"),
+    (FileView::Details, "详细信息"),
     (FileView::Small, "小图标"),
     (FileView::Medium, "中图标"),
     (FileView::Large, "大图标"),
@@ -462,14 +462,18 @@ impl Desktop {
                         let free_str = stats.free_bytes.map_or("未知".into(), |bytes| {
                             format!("{:.2} GB", bytes as f64 / 1_000_000_000.0)
                         });
-                        let summary = format!(
-                            "当前缓存：{} 项 · 已用 {:.2} GB · 所在盘剩余 {}\r\n队列状态：等待 {} · 处理中 {}",
+                        let mut summary = format!(
+                            "{} 项 · 已用 {:.2} GB · 所在盘剩余 {}",
                             stats.files,
                             stats.used_bytes as f64 / 1_000_000_000.0,
-                            free_str,
-                            data.waiting,
-                            data.active
+                            free_str
                         );
+                        if data.waiting > 0 || data.active > 0 {
+                            summary.push_str(&format!(
+                                "\r\n等待 {} · 处理中 {}",
+                                data.waiting, data.active
+                            ));
+                        }
                         Ok(modals::CacheDraft {
                             limit_gb_text: stats.limit_bytes.map_or(String::new(), |n| {
                                 format!("{:.2}", n as f64 / 1_000_000_000.0)
@@ -550,7 +554,7 @@ impl Desktop {
         modals::open_reference_dialog(
             self.hwnd,
             "搜索语法",
-            "默认搜索全部已登记的在线与离线分区，可在筛选器中缩小范围。选中任意示例可点击左下角复制：",
+            "默认搜索所有已登记分区，包括离线分区。可在筛选器中缩小范围。",
             "语法示例",
             "说明",
             SYNTAX_ROWS,
@@ -632,6 +636,15 @@ impl Desktop {
             )
         };
         let file = browse || search;
+        let asset = self.selected_volume_for_command();
+        let analyze = self.single().and_then(|i| self.record(i)).map_or_else(
+            || {
+                asset
+                    .as_ref()
+                    .is_some_and(|a| a.registration.state == "ready")
+            },
+            |record| record.online,
+        );
         enable(self.back, back);
         enable(self.forward, next);
         enable(self.up, up);
@@ -643,6 +656,32 @@ impl Desktop {
                 (FILTER, file),
                 (FOCUS_SEARCH, !tasks),
                 (PICK_VOLUME, browse || home),
+                (library::ASSET_DETAILS, home && asset.is_some()),
+                (
+                    library::INDEX,
+                    home && asset.as_ref().is_some_and(library::eligible)
+                        && self.snapshot.borrow().error.is_none(),
+                ),
+                (library::ANALYZE, analyze),
+                (
+                    files::OPEN,
+                    file && self.may_operate(files::OPEN)
+                        || home
+                            && asset.as_ref().is_some_and(|a| {
+                                matches!(a.registration.state.as_str(), "ready" | "historical")
+                            }),
+                ),
+                (files::OPEN_WITH, file && self.may_operate(files::OPEN_WITH)),
+                (files::LOCATE, file && self.may_operate(files::LOCATE)),
+                (
+                    files::BROWSE_PARENT,
+                    file && self.may_operate(files::BROWSE_PARENT),
+                ),
+                (
+                    files::PROPERTIES,
+                    file && self.may_operate(files::PROPERTIES),
+                ),
+                (files::FIT_COLUMNS, file && view == FileView::Details),
                 (PREVIEW, file),
                 (TREE, browse),
                 (BREADCRUMBS, browse),
@@ -676,12 +715,18 @@ impl Desktop {
                 (files::LARGE, file),
             ]
             .into_iter()
-            .chain(files::EDIT_MENU.iter().map(|(id, _)| {
-                (
-                    *id,
-                    file && (self.may_operate(*id) || !(*id >= files::OPEN && *id <= files::MORE)),
-                )
-            })) {
+            .chain(
+                files::EDIT_MENU
+                    .iter()
+                    .filter(|(id, _)| *id != 0)
+                    .map(|(id, _)| {
+                        (
+                            *id,
+                            file && (self.may_operate(*id)
+                                || !(*id >= files::OPEN && *id <= files::MORE)),
+                        )
+                    }),
+            ) {
                 let _ = EnableMenuItem(
                     menu,
                     id as u32,
