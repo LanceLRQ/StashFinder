@@ -85,6 +85,15 @@ fn file_updates_match_a_full_reload_and_preserve_old_snapshots() {
     .unwrap();
     db.finish_incremental(g).unwrap();
     let updated = old.refresh_files(&db).unwrap().unwrap();
+    let records = db.index_status().unwrap().records;
+    assert_eq!(
+        db.index_status_with_index(Some(&updated)).unwrap().records,
+        records
+    );
+    assert_eq!(
+        db.index_status_with_index(Some(&old)).unwrap().records,
+        records
+    );
     let full = SearchIndex::load(&db).unwrap().unwrap();
     let results = |idx: &SearchIndex| {
         let matches = idx

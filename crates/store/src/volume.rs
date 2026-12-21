@@ -716,12 +716,30 @@ impl Volume {
         Ok(())
     }
 
+    pub fn latest_generation(&self) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id,phase FROM generations ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
     pub fn index_status(&self) -> Result<stashfinder_core::index::IndexStatus> {
+        self.index_status_with_index(None)
+    }
+
+    pub fn index_status_with_index(
+        &self,
+        index: Option<&SearchIndex>,
+    ) -> Result<stashfinder_core::index::IndexStatus> {
         let active = self.active_generation()?;
         let row = self
             .db
             .query_row(
-                "SELECT id,phase,started,completed,error FROM generations ORDER BY id DESC LIMIT 1",
+                "SELECT id,phase,started,completed,error,revision FROM generations ORDER BY id DESC LIMIT 1",
                 [],
                 |r| {
                     Ok((
@@ -730,21 +748,30 @@ impl Volume {
                         r.get::<_, Option<i64>>(2)?,
                         r.get::<_, Option<i64>>(3)?,
                         r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((generation, phase, started, completed, error)) = row else {
+        let Some((generation, phase, started, completed, error, revision)) = row else {
             return Ok(stashfinder_core::index::IndexStatus {
                 phase: "not_indexed".into(),
                 ..Default::default()
             });
         };
-        let records = self.db.query_row(
-            "SELECT count(*) FROM paths WHERE generation=?1 AND parent IS NOT NULL",
-            [generation],
-            |r| r.get::<_, i64>(0),
-        )?;
+        let records = match index {
+            Some(index) if (index.generation, index.revision) == (generation, revision) => {
+                index.record_count()
+            }
+            _ => self
+                .db
+                .query_row(
+                    "SELECT count(*) FROM paths WHERE generation=?1 AND parent IS NOT NULL",
+                    [generation],
+                    |r| r.get::<_, i64>(0),
+                )?
+                .try_into()?,
+        };
         Ok(stashfinder_core::index::IndexStatus {
             task_id: None,
             journal_missing: false,
@@ -753,7 +780,7 @@ impl Volume {
             phase,
             started: started.map(u64::try_from).transpose()?,
             completed: completed.map(u64::try_from).transpose()?,
-            records: records.try_into()?,
+            records,
             error,
         })
     }

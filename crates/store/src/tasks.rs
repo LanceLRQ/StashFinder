@@ -151,8 +151,14 @@ impl Tasks {
         self.get(&id)
     }
     pub fn list(&self) -> Result<Vec<Task>> {
-        let mut stmt = self.db.prepare("SELECT id,partition_id,kind,mode,automatic,state,created,updated,error FROM tasks ORDER BY seq DESC")?;
-        let rows = stmt.query_map([], |r| {
+        self.query_tasks("ORDER BY seq DESC", [])
+    }
+    pub fn pending(&self) -> Result<Vec<Task>> {
+        self.query_tasks("WHERE state IN ('queued','waiting') ORDER BY seq", [])
+    }
+    fn query_tasks(&self, filter: &str, params: impl rusqlite::Params) -> Result<Vec<Task>> {
+        let mut stmt = self.db.prepare_cached(&format!("SELECT id,partition_id,kind,mode,automatic,state,created,updated,error FROM tasks {filter}"))?;
+        let rows = stmt.query_map(params, |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -185,9 +191,9 @@ impl Tasks {
         .collect()
     }
     pub fn get(&self, id: &str) -> Result<Task> {
-        self.list()?
+        self.query_tasks("WHERE id=?1", [id])?
             .into_iter()
-            .find(|r| r.id == id)
+            .next()
             .context("任务不存在或已过期")
     }
     pub fn set_state(&mut self, id: &str, state: &str, error: Option<&str>) -> Result<()> {

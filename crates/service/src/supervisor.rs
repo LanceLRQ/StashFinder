@@ -764,12 +764,12 @@ impl Shared {
         catalog.open_volume(&row)
     }
     fn publish(&self, partition: &str, db: &Volume, startup: bool) -> Result<()> {
-        let status = db.index_status()?;
         let index = if startup {
             SearchIndex::load_startup(db, &self.stop)?
         } else {
             SearchIndex::load_cancelled(db, &self.stop)?
         };
+        let status = db.index_status_with_index(index.as_ref())?;
         self.install_index(partition, status, index);
         Ok(())
     }
@@ -808,17 +808,12 @@ fn run(shared: Arc<Shared>, factory: Box<SourceFactory>, scan_factory: Box<ScanF
                 let result = (|| -> Result<()> {
                     let catalog = Catalog::read(&shared.root)?;
                     let mut db = catalog.open_volume(row)?;
-                    let status = db.index_status()?;
-                    if status.phase == "initial_paths" {
-                        db.discard_initial(
-                            status.generation.context("构建代次缺失")?,
-                            "上次构建中断，将重新建立",
-                        )?;
-                    } else if status.phase == "building" {
-                        db.fail_generation(
-                            status.generation.context("构建代次缺失")?,
-                            "上次构建中断，将重新建立",
-                        )?;
+                    if let Some((generation, phase)) = db.latest_generation()? {
+                        if phase == "initial_paths" {
+                            db.discard_initial(generation, "上次构建中断，将重新建立")?;
+                        } else if phase == "building" {
+                            db.fail_generation(generation, "上次构建中断，将重新建立")?;
+                        }
                     }
                     shared.publish(&row.partition_id, &db, true)
                 })();
@@ -854,6 +849,7 @@ fn run(shared: Arc<Shared>, factory: Box<SourceFactory>, scan_factory: Box<ScanF
 fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactory, worker: usize) {
     let mut failures: HashMap<String, (u32, Instant)> = HashMap::new();
     let mut last_check = Instant::now() - Duration::from_secs(3);
+    let mut interval = Duration::from_secs(2);
     let mut position = 0usize;
     let mut watchers: HashMap<String, Box<dyn scan::Source>> = HashMap::new();
     let mut observed = HashMap::<String, index::ObservedCursor>::new();
@@ -895,13 +891,8 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
         }
         let selected = shared.with_tasks(|tasks| {
             let enabled = tasks.enabled()?;
-            let mut rows = tasks.list()?;
-            rows.reverse();
-            for task in rows {
-                if !matches!(task.state.as_str(), "queued" | "waiting")
-                    || (task.automatic && !enabled)
-                    || tasks.paused(&task.partition_id)?
-                {
+            for task in tasks.pending()? {
+                if (task.automatic && !enabled) || tasks.paused(&task.partition_id)? {
                     continue;
                 }
                 let Some(asset) = snapshot
@@ -922,12 +913,14 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
             Ok(None)
         });
         let mut selected = selected.unwrap_or(None);
+        let mut detected_source = None;
         if selected.is_none()
-            && last_check.elapsed() >= Duration::from_secs(2)
+            && last_check.elapsed() >= interval
             && snapshot.error.is_none()
             && !snapshot.busy
         {
             last_check = Instant::now();
+            interval = (interval * 2).min(Duration::from_secs(2));
             let candidates = snapshot
                 .assets
                 .iter()
@@ -987,15 +980,15 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
                     watchers.remove(id);
                     let source = factory(asset)?;
                     let mut db = shared.load(id)?;
-                    if let Some(g) = db.active_generation()?
+                    let active = db.active_generation()?;
+                    if let Some(g) = active
                         && index::exclude_runtime_paths(source.as_ref(), &mut db, g)?
                     {
                         shared.publish(id, &db, false)?;
                     }
-                    let status = db.index_status()?;
                     let journal = source.journal()?;
                     let Some(journal) = journal else {
-                        if let Some(g) = status.active_generation {
+                        if let Some(g) = active {
                             db.mark_stale(g, "USN 日志不可用，等待选择扫描方式或单独授权", true)?;
                             shared
                                 .states
@@ -1023,21 +1016,18 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
                             Ok(None)
                         });
                     };
-                    let cursor = status
-                        .active_generation
-                        .map(|g| db.cursor(g))
-                        .transpose()?
-                        .flatten();
+                    let cursor = active.map(|g| db.cursor(g)).transpose()?.flatten();
                     let pending = shared.with_tasks(|t| t.rebuild_confirmation_pending(id))?;
                     let kind = match cursor {
                         Some(c) if index::cursor_matches_journal(&c, &journal) => {
                             // An unfinished successor does not invalidate the active cursor.
                             let check_changes = !pending
-                                && (status.generation != status.active_generation
-                                    || status.phase == "ready");
+                                && db.latest_generation()?.is_some_and(|(g, phase)| {
+                                    Some(g) != active || phase == "ready"
+                                });
                             if c.next == journal.next
                                 && check_changes
-                                && let Some(generation) = status.active_generation
+                                && let Some(generation) = active
                                 && !db.has_pending_metadata(generation)?
                             {
                                 return Ok(None);
@@ -1057,10 +1047,15 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
                         }
                         Some(_) => "rebuild",
                         None if pending => return Ok(None),
-                        None if status.active_generation.is_some() => "sync",
+                        None if active.is_some() => "sync",
                         _ => "build",
                     };
-                    shared.with_tasks(|t| t.enqueue(id, kind, IndexMode::Journal, true).map(Some))
+                    let task =
+                        shared.with_tasks(|t| t.enqueue(id, kind, IndexMode::Journal, true))?;
+                    if task.kind == "sync" {
+                        detected_source = Some(source);
+                    }
+                    Ok(Some(task))
                 })();
                 if shared.stop.load(Ordering::Acquire) {
                     break;
@@ -1200,12 +1195,8 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
                     }
                     result
                 } else if task.kind == "sync" {
-                    let source = factory(&asset)?;
-                    {
-                        let mut states = shared.states.lock().unwrap_or_else(|e| e.into_inner());
-                        states.entry(task.partition_id.clone()).or_default().phase =
-                            "syncing".into();
-                    }
+                    // Only reuse within this turn. synchronize verifies the volume again.
+                    let source = detected_source.map_or_else(|| factory(&asset), Ok)?;
                     let cached = shared
                         .caches
                         .lock()
@@ -1217,7 +1208,11 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
                     }
                     match index::synchronize(source.as_ref(), &mut db, &cancel) {
                         Ok(false) if cached.is_some() => {
-                            shared.install_index(&task.partition_id, db.index_status()?, None);
+                            shared.install_index(
+                                &task.partition_id,
+                                db.index_status_with_index(cached.as_deref())?,
+                                None,
+                            );
                             return Ok(());
                         }
                         Ok(_) => match cached {
@@ -1313,7 +1308,8 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
                 }
                 match result {
                     Ok(Some(index)) => {
-                        shared.install_index(&task.partition_id, db.index_status()?, Some(index));
+                        let status = db.index_status_with_index(Some(&index))?;
+                        shared.install_index(&task.partition_id, status, Some(index));
                         Ok(())
                     }
                     result => {
@@ -1333,6 +1329,10 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
                 match &result {
                     Ok(()) => {
                         failures.remove(&task.partition_id);
+                        if task.kind == "sync" {
+                            last_check = Instant::now();
+                            interval = Duration::from_millis(500);
+                        }
                         let catching_up = shared
                             .states
                             .lock()

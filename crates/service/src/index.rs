@@ -1044,7 +1044,11 @@ pub fn synchronize(source: &dyn Source, db: &mut Volume, cancelled: &AtomicBool)
                 changed = true;
             }
         }
-        if changed || db.index_status()?.phase != "ready" {
+        if changed
+            || db
+                .latest_generation()?
+                .is_none_or(|(_, phase)| phase != "ready")
+        {
             db.finish_incremental(generation)?;
             return Ok(true);
         }

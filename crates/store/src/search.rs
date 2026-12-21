@@ -140,6 +140,10 @@ impl CachedRow {
 type PathConsumer<'a> = dyn FnMut(&[u8], &[u8], Option<&[u8]>, String) -> Result<()> + 'a;
 
 impl SearchIndex {
+    pub(crate) fn record_count(&self) -> u64 {
+        self.entries.len() as u64
+    }
+
     pub fn is_live_sync(&self, status: &stashfinder_core::index::IndexStatus) -> bool {
         status.phase == "syncing"
             && status.active_generation == Some(self.generation)
