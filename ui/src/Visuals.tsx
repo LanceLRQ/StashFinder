@@ -10,6 +10,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { EntryRef } from "./file-operations";
+import type { FileRow } from "./browse-api";
 import type { VisualImage } from "./visual-api";
 import ThumbnailJobs, { type ThumbnailScope } from "./ThumbnailJobs";
 import "./visuals.css";
@@ -154,6 +155,7 @@ function drainThumbnails() {
 
 export function useFileVisual(
   reference: EntryRef | undefined,
+  expected: FileRow | undefined,
   kind: "icon" | "thumbnail",
   size: number,
   connection?: string,
@@ -164,6 +166,7 @@ export function useFileVisual(
     kind === "thumbnail" ? context?.thumbnailRevision : undefined;
   const key = JSON.stringify([
     reference && { ...reference, revision: undefined },
+    reference && expected,
     kind,
     size,
     connection,
@@ -177,7 +180,7 @@ export function useFileVisual(
     error: string;
   }>({ key: "", image: null, phase: "", error: "" });
   useEffect(() => {
-    if (!context || !reference) return;
+    if (!context || !reference || !expected) return;
     let live = true;
     let done = false;
     let started = false;
@@ -215,6 +218,7 @@ export function useFileVisual(
       void invoke<VisualImage>("visual_preview", {
         requestId,
         reference,
+        expected,
         kind,
         size,
       })

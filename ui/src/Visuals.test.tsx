@@ -88,6 +88,7 @@ test("thumbnail grids reuse versioned cache requests, cancel the old size and fa
     expect(invoke).toHaveBeenCalledWith("visual_preview", {
       requestId: expect.any(String),
       reference,
+      expected: row("hit.png", 2),
       size: 32,
       kind: "thumbnail",
     }),

@@ -438,7 +438,7 @@ pub(crate) fn decode_name(bytes: &[u8]) -> Result<String> {
     Ok(decode_units(units, bytes.len() / 2))
 }
 
-fn decode_units(units: impl Iterator<Item = u16>, capacity: usize) -> String {
+pub(crate) fn decode_units(units: impl Iterator<Item = u16>, capacity: usize) -> String {
     let mut value = String::with_capacity(capacity);
     for character in char::decode_utf16(units) {
         match character {

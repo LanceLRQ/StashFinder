@@ -117,6 +117,55 @@ fn verify_thumbnail_identities_on_legacy_catalog_copy() {
 }
 
 #[test]
+fn preview_survives_unrelated_sync_but_rejects_changed_files_and_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v.sqlite");
+    let (_volume, reference) = fixture(&path);
+    let expected = stashfinder_core::index::SearchRow {
+        entry: vec![3],
+        object: 8u64.to_le_bytes().to_vec(),
+        parent: vec![2],
+        name: r"\u{d800}.txt".into(),
+        path: r"资料\\u{d800}.txt".into(),
+        kind: "file".into(),
+        attributes: 0,
+        size: None,
+        created: None,
+        modified: None,
+    };
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    sql.execute_batch(
+        "UPDATE generations SET revision=revision+1,phase='syncing',journal=zeroblob(8),next_usn=9;
+         UPDATE objects SET size=12 WHERE id=x'0500000000000000'",
+    )
+    .unwrap();
+    let preview = |row| file_operations::preview_record(&path, &reference, row);
+    let file = preview(&expected).expect("an unrelated write must not invalidate the visible file");
+    assert_eq!(
+        file.reference.revision,
+        (reference.revision.parse::<i64>().unwrap() + 1).to_string()
+    );
+    assert_eq!(file.thumbnail_proof().unwrap().frn, 8);
+    assert!(file_operations::record(&path, &reference).is_err());
+    assert!(file_operations::resolve(&path, &reference, false).is_err());
+    let mut other = expected.clone();
+    other.object = 7u64.to_le_bytes().to_vec();
+    assert!(preview(&other).is_err());
+    let mut resized = expected.clone();
+    resized.size = Some("1".into());
+    assert!(preview(&resized).is_err());
+    let mut modified = expected.clone();
+    modified.modified = Some("0".into());
+    assert!(preview(&modified).is_err());
+    sql.execute_batch("UPDATE paths SET name=x'4100' WHERE id=x'02'")
+        .unwrap();
+    assert!(preview(&expected).is_err());
+    sql.execute_batch("DELETE FROM paths WHERE id=x'03'")
+        .unwrap();
+    assert!(preview(&expected).is_err());
+}
+
+#[test]
 fn thumbnail_review_requires_a_continuous_published_snapshot() {
     let temp = tempfile::tempdir().unwrap();
     let path = &temp.path().join("index.db");

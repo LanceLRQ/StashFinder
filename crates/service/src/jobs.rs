@@ -314,7 +314,18 @@ impl Indexes {
         self.selection
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .inspect(reference, snapshot)
+            .inspect(reference, snapshot, None)
+    }
+    pub fn selection_preview(
+        &self,
+        reference: &stashfinder_core::file_operations::EntryRef,
+        expected: &SearchRow,
+        snapshot: &Snapshot,
+    ) -> Result<stashfinder_core::file_operations::VisualRecord> {
+        self.selection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .inspect(reference, snapshot, Some(expected))
     }
     pub fn status(&self, partition: &str) -> IndexStatus {
         self.runner.status(partition)

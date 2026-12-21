@@ -705,6 +705,7 @@ test("requests a thumbnail after tree navigation even if progress events are una
       requestId: expect.any(String),
       kind: "thumbnail",
       size: 128,
+      expected: row(4, "movie.mkv"),
       reference: {
         partition_id: "p",
         filesystem_id: "fs",

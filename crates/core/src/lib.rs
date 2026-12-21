@@ -9,7 +9,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 24;
 pub const PAGE_BUDGET: usize = 16 * 1024;
 // One scan result can contain three UTF-16 path IDs encoded as JSON byte arrays.
 // Keep ordinary pages small, but allow a single long record and its directory context.
@@ -126,6 +126,10 @@ pub enum Action {
     },
     FileDestination(file_operations::EntryRef),
     FileInspect(file_operations::EntryRef),
+    FilePreview {
+        reference: file_operations::EntryRef,
+        expected: Box<index::SearchRow>,
+    },
     ThumbnailReview(Vec<file_operations::ThumbnailProof>),
     ThumbnailBegin(file_operations::ThumbnailScope),
     ThumbnailPage {

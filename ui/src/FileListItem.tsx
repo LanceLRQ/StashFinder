@@ -24,7 +24,7 @@ export default function FileListItem({
   index: number;
   total: number;
   selected: boolean;
-  file?: Pick<FileRow, "name" | "kind" | "object">;
+  file?: FileRow;
   active: boolean;
   reference?: EntryRef;
   connection?: string;
@@ -41,6 +41,7 @@ export default function FileListItem({
     <FileIcon
       key={JSON.stringify(file.object)}
       active={active}
+      file={file}
       name={file.name}
       folder={file.kind === "folder"}
       reference={reference}

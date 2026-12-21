@@ -14,6 +14,51 @@ pub fn record(path: &Path, reference: &EntryRef) -> Result<ResolvedEntry> {
     let tx = db.transaction()?;
     resolve_in(&tx, reference, true, true)
 }
+
+fn current_reference(tx: &rusqlite::Transaction<'_>, reference: &EntryRef) -> Result<EntryRef> {
+    let mut reference = reference.clone();
+    reference.revision = tx
+        .query_row(
+            "SELECT revision FROM generations WHERE id=?1",
+            [&reference.generation],
+            |r| r.get::<_, i64>(0),
+        )?
+        .to_string();
+    Ok(reference)
+}
+
+/// A live USN update can advance the volume revision while a preview is queued.
+/// Resolve and check the displayed file in one snapshot, never by its display path.
+pub fn preview_record(
+    path: &Path,
+    reference: &EntryRef,
+    expected: &stashfinder_core::index::SearchRow,
+) -> Result<ResolvedEntry> {
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = db.transaction()?;
+    let current = current_reference(&tx, reference)?;
+    let file = resolve_in(&tx, &current, true, true)?;
+    if current.revision != reference.revision {
+        ensure!(
+            (0..current.revision.parse::<i64>()?).contains(&reference.revision.parse()?)
+                && matches!(file.identity, Some(ExpectedIdentity::Ntfs { .. }))
+                && expected.entry == reference.entry
+                && expected.object == file.object
+                && file.parent.as_ref() == Some(&expected.parent)
+                && file.folder == (expected.kind == "folder")
+                && expected.size == file.size.map(|n| n.to_string())
+                && expected.created == file.created.map(|n| n.to_string())
+                && expected.modified == file.modified.map(|n| n.to_string())
+                && expected.path
+                    == crate::search::decode_units(
+                        file.relative.iter().copied(),
+                        file.relative.len()
+                    ),
+            "索引记录已变化，请刷新重选"
+        );
+    }
+    Ok(file)
+}
 fn resolve_in(
     tx: &rusqlite::Transaction<'_>,
     reference: &EntryRef,
@@ -404,14 +449,7 @@ fn analysis_file(tx: &rusqlite::Transaction<'_>, reference: &EntryRef) -> Result
 pub fn current_video(path: &Path, reference: &EntryRef) -> Result<(ResolvedEntry, Option<bool>)> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = db.transaction()?;
-    let mut reference = reference.clone();
-    reference.revision = tx
-        .query_row(
-            "SELECT revision FROM generations WHERE id=?1",
-            [&reference.generation],
-            |r| r.get::<_, i64>(0),
-        )?
-        .to_string();
+    let reference = current_reference(&tx, reference)?;
     let file = analysis_file(&tx, &reference)?;
     let video = tx
         .query_row(

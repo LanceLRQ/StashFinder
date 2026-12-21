@@ -19,6 +19,7 @@ export default function ThumbnailPreview({
   const folder = file.kind === "folder";
   const visual = useFileVisual(
     folder ? undefined : reference,
+    file,
     "thumbnail",
     512,
     connection || "unconfirmed",
@@ -120,6 +121,7 @@ export default function ThumbnailPreview({
           />
         ) : (
           <FileIcon
+            file={file}
             name={file.name}
             folder={folder}
             reference={outdated ? undefined : reference}

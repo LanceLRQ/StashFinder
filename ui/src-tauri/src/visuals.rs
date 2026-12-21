@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use stashfinder_core::{
     Action, Response,
     file_operations::{EntryRef, PreparedTarget, ThumbnailTypes, VisualRecord},
+    index::SearchRow,
 };
 use stashfinder_windows::file_operations::verify;
 use std::{
@@ -430,6 +431,7 @@ pub async fn visual_preview(
     state: State<'_, Visuals>,
     request_id: String,
     reference: EntryRef,
+    expected: SearchRow,
     kind: Kind,
     size: u32,
 ) -> Result<Image, String> {
@@ -441,14 +443,23 @@ pub async fn visual_preview(
             serde_json::json!({ "request_id": event_id, "phase": phase }),
         );
     });
-    preview(&state, paths, request_id, reference, kind, size, notify).await
+    preview(
+        &state,
+        paths,
+        request_id,
+        (reference, expected),
+        kind,
+        size,
+        notify,
+    )
+    .await
 }
 
 pub async fn preview(
     state: &Visuals,
     paths: Paths,
     request_id: String,
-    reference: EntryRef,
+    (reference, expected): (EntryRef, SearchRow),
     kind: Kind,
     size: u32,
     notify: Notify,
@@ -457,9 +468,12 @@ pub async fn preview(
     let mut work = Work::new(shared.clone(), request_id).map_err(|e| e.to_string())?;
     let _permit = work.enter(&notify).await.map_err(|e| e.to_string())?;
     notify("record");
-    let response = crate::runtime::request(Action::FileInspect(reference))
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let response = crate::runtime::request(Action::FilePreview {
+        reference,
+        expected: Box::new(expected),
+    })
+    .await
+    .map_err(|e| format!("{e:#}"))?;
     let Response::VisualRecord(record) = response else {
         return Err("图片条目响应无效".into());
     };

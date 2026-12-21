@@ -1,4 +1,5 @@
 import { useState } from "react";
+import type { FileRow } from "./browse-api";
 import type { EntryRef } from "./file-operations";
 import { useFileVisual, useTypeIcon } from "./Visuals";
 import WorkspaceIcon from "./WorkspaceIcon";
@@ -6,6 +7,7 @@ import WorkspaceIcon from "./WorkspaceIcon";
 export default function FileIcon({
   name,
   folder,
+  file,
   reference,
   connection,
   size = 32,
@@ -14,6 +16,7 @@ export default function FileIcon({
 }: {
   name: string;
   folder: boolean;
+  file?: FileRow;
   reference?: EntryRef;
   connection?: string;
   size?: number;
@@ -23,15 +26,16 @@ export default function FileIcon({
   const iconSize = Math.min(256, Math.ceil(size * window.devicePixelRatio));
   const type = useTypeIcon(name, folder, iconSize, active);
   const specific = folder || /\.(exe|dll|lnk|ico|cur)$/i.test(name);
-  const file = useFileVisual(
+  const visual = useFileVisual(
     active && (thumbnail ? !folder : specific) ? reference : undefined,
+    file,
     thumbnail ? "thumbnail" : "icon",
     thumbnail ? size : iconSize,
     connection,
     thumbnail,
   );
   const [broken, setBroken] = useState<string | null>(null);
-  const custom = file.image?.data_url;
+  const custom = visual.image?.data_url;
   const url =
     custom && custom !== broken
       ? custom
@@ -60,7 +64,7 @@ export default function FileIcon({
       ) : (
         <span className="file-mark" />
       )}
-      {thumbnail && connection === "online" && file.phase && (
+      {thumbnail && connection === "online" && visual.phase && (
         <span className="index-spinner thumbnail-pending" />
       )}
     </span>

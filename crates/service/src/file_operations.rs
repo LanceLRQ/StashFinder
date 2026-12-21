@@ -55,15 +55,23 @@ impl Selection {
         }
         file_operations::thumbnail_review(&catalog.volume_path(&registered.filesystem_id)?, proofs)
     }
-    pub fn inspect(&self, reference: &EntryRef, snapshot: &Snapshot) -> Result<VisualRecord> {
+    pub fn inspect(
+        &self,
+        reference: &EntryRef,
+        snapshot: &Snapshot,
+        preview: Option<&stashfinder_core::index::SearchRow>,
+    ) -> Result<VisualRecord> {
         let catalog = Catalog::read(&self.root)?;
         let registered = catalog.get(&reference.partition_id)?;
         ensure!(
             registered.filesystem_id == reference.filesystem_id,
             "文件系统登记已变化"
         );
-        let file =
-            file_operations::record(&catalog.volume_path(&reference.filesystem_id)?, reference)?;
+        let path = catalog.volume_path(&reference.filesystem_id)?;
+        let file = match preview {
+            Some(expected) => file_operations::preview_record(&path, reference, expected)?,
+            None => file_operations::record(&path, reference)?,
+        };
         let asset = snapshot
             .assets
             .iter()
