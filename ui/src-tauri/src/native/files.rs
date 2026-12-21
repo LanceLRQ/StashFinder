@@ -537,6 +537,7 @@ impl Desktop {
         self.set_status_left(&status);
         self.show_empty_message();
         self.changing.set(false);
+        self.queue_images();
         self.sync_sort_header();
         self.update_preview();
         self.update_menu();
@@ -596,6 +597,7 @@ impl Desktop {
         self.set_status_left(&status);
         self.show_empty_message();
         self.changing.set(false);
+        self.queue_images();
         if selection_changed
             || self
                 .single()
@@ -1186,6 +1188,9 @@ impl Desktop {
                     }
                     if item.mask.contains(LVIF_IMAGE) {
                         item.iImage = self.row_image(row);
+                        if item.iImage == 0 {
+                            self.queue_images();
+                        }
                     }
                 }
                 LVN_COLUMNCLICK if !self.changing.get() => {
@@ -1195,6 +1200,7 @@ impl Desktop {
                     self.defer_preview()
                 }
                 LVN_ODCACHEHINT => {
+                    self.queue_images();
                     let hint = &*(l.0 as *const NMLVCACHEHINT);
                     self.view_hint.set(Some((
                         hint.iFrom.max(0) as usize,

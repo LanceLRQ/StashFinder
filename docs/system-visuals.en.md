@@ -2,7 +2,7 @@
 
 [简体中文](system-visuals.md)
 
-File lists display icons associated with file types in Windows. Large layouts request larger Windows icons and account for display scaling. Folders, applications, shortcuts, and similar entries request their individual icons when online, with generic type icons as a fallback. Type icons do not require access to the source file and also work for offline records.
+Details view groups Windows type icon requests by extension and reuses them when scrolling or paging. Large layouts request larger Windows icons and account for display scaling. Folders, applications, shortcuts, and similar entries request their individual icons when online, with generic type icons as a fallback. Type icons do not require access to the source file and also work for offline records.
 
 The preview pane and thumbnail list check the offline library, the temporary browsing cache, and then the Windows thumbnail cache. On a miss, Windows may generate a thumbnail. Online tiles show a loading indicator alongside their type icon while waiting for a thumbnail. Both views share the image requested at 512 pixels. Older small images remain readable at their original requested size when offline. Format support depends on the Windows thumbnail providers installed on the computer.
 

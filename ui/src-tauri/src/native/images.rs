@@ -17,10 +17,37 @@ use windows::Win32::Graphics::Gdi::{
 pub(super) const REBUILD_THUMBNAIL: usize = 320;
 pub(super) const KEEP_THUMBNAIL: usize = 321;
 type Key = (TabId, u64, usize);
-type EntryIconKey = (String, Vec<u8>, Option<String>, Option<String>);
+// The list generation already distinguishes icon sizes and display DPI.
+fn type_key(name: &str, folder: bool) -> String {
+    if folder {
+        return "/".into();
+    }
+    std::path::Path::new(name)
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase()
+}
+fn needs_file_image(extension: &str, online: bool, grid: bool) -> bool {
+    if extension == "/" {
+        return online;
+    }
+    grid || online
+        && matches!(
+            extension,
+            "exe" | "lnk" | "ico" | "url" | "scr" | "cpl" | "cur" | "ani" | "appref-ms"
+        )
+}
+type EntryIconKey = (stashfinder_core::file_operations::EntryRef, Vec<u8>, bool);
+fn entry_key(record: &operations::FileRecord) -> EntryIconKey {
+    (
+        record.reference.clone(),
+        record.row.object.clone(),
+        record.online,
+    )
+}
 type PreviewIdentity = (
-    String,
-    Vec<u8>,
+    EntryIconKey,
     Option<String>,
     Option<String>,
     String,
@@ -37,7 +64,11 @@ pub(super) struct Images {
     generation: Cell<u64>,
     entry_icons: RefCell<HashMap<EntryIconKey, i32>>,
     free_slots: RefCell<Vec<i32>>,
-    pending: RefCell<HashSet<Key>>,
+    pending: RefCell<HashMap<Key, String>>,
+    pending_types: RefCell<HashSet<String>>,
+    type_icons: RefCell<HashMap<String, i32>>,
+    queued: Cell<bool>,
+    dirty: RefCell<HashSet<i32>>,
     bitmap: Cell<HBITMAP>,
     preview_raster: RefCell<Option<Raster>>,
     preview_key: Cell<Option<Key>>,
@@ -61,6 +92,143 @@ impl Drop for Images {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "runs an isolated Win32 list and the local Shell icon provider"]
+fn visible_type_icons() -> Result<()> {
+    use stashfinder_core::index::{SearchHit, SearchRow};
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir()?;
+    // SAFETY: This test owns the hidden window, controls and message loop on one thread.
+    unsafe {
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES
+                | ICC_TAB_CLASSES
+                | ICC_TREEVIEW_CLASSES
+                | ICC_PROGRESS_CLASS
+                | ICC_BAR_CLASSES,
+        })
+        .ok()?;
+        let instance = instance()?;
+        chrome::register_classes(instance)?;
+        inspector::register_inspector_class(instance)?;
+        let name = w!("StashFinderIconTest");
+        assert_ne!(
+            RegisterClassW(&WNDCLASSW {
+                hInstance: instance,
+                lpszClassName: name,
+                lpfnWndProc: Some(window_proc),
+                ..Default::default()
+            }),
+            0
+        );
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            name,
+            name,
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            1400,
+            3000,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?;
+        let root = dir.path().to_path_buf();
+        let app = Rc::new(Desktop::new(
+            hwnd,
+            root.clone(),
+            root.clone(),
+            LayoutPrefs::load(&root),
+            None,
+        )?);
+        DESKTOP.set(Some(app.clone()));
+        let prefs = Preferences::default();
+        let mut search = Search::new("fixture".into(), &prefs);
+        search.total = 40;
+        for i in 0..40usize {
+            let ext = ["txt", "png", "pdf", "mp4", "zip"][i % 5];
+            let file = SearchRow {
+                entry: vec![i as u8],
+                object: vec![i as u8],
+                parent: vec![],
+                name: format!("file-{i}.{ext}"),
+                path: "test".into(),
+                kind: "file".into(),
+                attributes: 0,
+                size: Some("20".into()),
+                created: None,
+                modified: None,
+            };
+            search.rows.insert(
+                i,
+                SearchHit {
+                    duplicate_group: None,
+                    hard_link: false,
+                    filesystem_id: "fs".into(),
+                    partition_id: "p".into(),
+                    partition_name: "test".into(),
+                    connection: "offline".into(),
+                    mounts: vec![],
+                    generation: 1,
+                    revision: 1,
+                    partial: false,
+                    indexed_at: None,
+                    needs_validation: false,
+                    file,
+                },
+            );
+        }
+        app.tabs
+            .borrow_mut()
+            .add(Page::Search(Box::new(search)), &prefs);
+        app.rebuild_tabs();
+        app.layout();
+        let mut cold = vec![];
+        let mut warm = vec![];
+        for _ in 0..10 {
+            app.set_images(0);
+            let start = Instant::now();
+            app.present(true);
+            place(app.list, 0, 0, 1200, 3200);
+            assert!(app.visible_range().1 >= 40, "{:?}", app.visible_range());
+            let mut tick = start;
+            while (0..40).any(|i| app.row_image(i) <= 0) {
+                if tick.elapsed() >= Duration::from_millis(250) {
+                    app.images_tick();
+                    tick = Instant::now();
+                }
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                assert!(start.elapsed().as_secs() < 6);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            cold.push(start.elapsed().as_micros());
+            let start = Instant::now();
+            app.present(false);
+            assert!((0..40).all(|i| app.row_image(i) > 0));
+            warm.push(start.elapsed().as_micros());
+        }
+        cold.sort_unstable();
+        warm.sort_unstable();
+        let icons = (0..40).map(|i| app.row_image(i)).collect::<HashSet<_>>();
+        eprintln!(
+            "40 rows, slots={}, cold_us={cold:?}, warm_us={warm:?}",
+            icons.len()
+        );
+        DESKTOP.set(None);
+        DestroyWindow(hwnd)?;
+        assert_eq!(icons.len(), 5);
+    }
+    Ok(())
 }
 
 struct Raster {
@@ -265,7 +433,12 @@ impl Desktop {
             .set(self.images.generation.get().wrapping_add(1));
         self.images.free_slots.borrow_mut().clear();
         self.images.entry_icons.borrow_mut().clear();
-        self.images.pending.borrow_mut().clear();
+        for (_, request) in self.images.pending.borrow_mut().drain() {
+            visuals::cancel(&self.visuals, &request);
+        }
+        self.images.pending_types.borrow_mut().clear();
+        self.images.type_icons.borrow_mut().clear();
+        self.images.dirty.borrow_mut().clear();
         if !next.is_invalid() {
             // SAFETY: The standard icon is shared and copied into the owned list.
             unsafe {
@@ -279,18 +452,58 @@ impl Desktop {
         if self.images.size.get() == 0 {
             return -1;
         }
-        if let Some(record) = self.record(row) {
-            let ekey = (
-                record.source.id,
-                record.row.entry,
-                record.row.size,
-                record.row.modified,
-            );
-            if let Some(&idx) = self.images.entry_icons.borrow().get(&ekey) {
-                return idx;
-            }
+        let Some(record) = self.record(row) else {
+            return 0;
+        };
+        let ext = type_key(&record.row.name, record.row.kind == "folder");
+        if needs_file_image(&ext, record.online, self.images.size.get() > 18)
+            && let Some(&index) = self.images.entry_icons.borrow().get(&entry_key(&record))
+            && index > 0
+        {
+            return index;
         }
-        0
+        self.images
+            .type_icons
+            .borrow()
+            .get(&ext)
+            .copied()
+            .unwrap_or(0)
+    }
+    pub(super) fn queue_images(&self) {
+        if self.images.size.get() == 0 || self.images.queued.replace(true) {
+            return;
+        }
+        // SAFETY: This is a value-only wakeup for our own window.
+        if unsafe { PostMessageW(Some(self.hwnd), LOAD_IMAGES, WPARAM(0), LPARAM(0)) }.is_err() {
+            self.images.queued.set(false);
+        }
+    }
+    fn add_raster(&self, image: Option<Raster>) -> i32 {
+        let background = self.theme.borrow().palette.content_bg;
+        let Some(bm) =
+            image.and_then(|r| bitmap(&r, self.images.pixel_size.get(), background).ok())
+        else {
+            return 0;
+        };
+        // SAFETY: Both image list operations copy the bitmap before we release it.
+        let index = unsafe {
+            let list = self.images.list.get();
+            let index = if let Some(slot) = self.images.free_slots.borrow_mut().pop() {
+                if ImageList_Replace(list, slot, bm, None).as_bool() {
+                    slot
+                } else {
+                    0
+                }
+            } else {
+                ImageList_Add(list, bm, None)
+            };
+            let _ = DeleteObject(bm.into());
+            index.max(0)
+        };
+        if index > 0 {
+            self.images.dirty.borrow_mut().insert(index);
+        }
+        index
     }
     pub(super) fn images_tick(&self) {
         let status = batch::status(&self.visuals);
@@ -335,6 +548,10 @@ impl Desktop {
                 self.refresh_status_right();
             }
         }
+        self.queue_images();
+    }
+    pub(super) fn load_images(&self) {
+        self.images.queued.set(false);
         let size = self.images.size.get();
         if size == 0 || self.images.list.get().is_invalid() {
             return;
@@ -344,126 +561,169 @@ impl Desktop {
             (tabs.active().id, tabs.active().epoch)
         };
         let (start, end) = self.visible_range();
-        let total = send(self.list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
-        if self.images.entry_icons.borrow().len() >= 384 {
-            // Keep the image list attached and recycle only slots outside the viewport.
-            let visible: HashSet<_> = (start..end.min(total))
-                .map(|row| self.row_image(row))
-                .collect();
-            self.images.entry_icons.borrow_mut().retain(|_, index| {
-                if *index > 0 && !visible.contains(index) {
-                    self.images.free_slots.borrow_mut().push(*index);
-                    return false;
+        let end = end.min(send(self.list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize);
+        let dirty = self.images.dirty.take();
+        if !dirty.is_empty() {
+            let mut first = None;
+            for pos in start..=end {
+                if pos < end && dirty.contains(&self.row_image(pos)) {
+                    first.get_or_insert(pos);
+                } else if let Some(from) = first.take() {
+                    send(self.list, LVM_REDRAWITEMS, from, (pos - 1) as isize);
                 }
-                *index > 0
+            }
+        }
+        let mut types: HashMap<String, usize> = HashMap::new();
+        let mut records = Vec::new();
+        for pos in start..end {
+            let Some(record) = self.record(pos) else {
+                continue;
+            };
+            let ext = type_key(&record.row.name, record.row.kind == "folder");
+            let specific = needs_file_image(&ext, record.online, size > 18);
+            *types.entry(ext).or_default() += 1;
+            if specific {
+                records.push(((tab, epoch, pos), record));
+            }
+        }
+        if self.images.type_icons.borrow().len() >= 256 {
+            self.images.type_icons.borrow_mut().retain(|ext, index| {
+                if types.contains_key(ext) {
+                    return true;
+                }
+                if *index > 0 {
+                    self.images.free_slots.borrow_mut().push(*index);
+                }
+                false
             });
         }
-        let available = 6_usize.saturating_sub(self.images.pending.borrow().len());
-        let mut requests = vec![];
-        for pos in start..end.min(total) {
-            if requests.len() == available {
+        if self.images.entry_icons.borrow().len() >= 384 {
+            let visible = records
+                .iter()
+                .map(|(_, r)| entry_key(r))
+                .collect::<HashSet<_>>();
+            self.images.entry_icons.borrow_mut().retain(|key, index| {
+                if visible.contains(key) {
+                    return true;
+                }
+                if *index > 0 {
+                    self.images.free_slots.borrow_mut().push(*index);
+                }
+                false
+            });
+        }
+        self.images.pending.borrow_mut().retain(|&(t, e, p), id| {
+            if (t, e) == (tab, epoch) && (start..end).contains(&p) {
+                return true;
+            }
+            visuals::cancel(&self.visuals, id);
+            false
+        });
+        let mut available = 6usize.saturating_sub(
+            self.images.pending.borrow().len() + self.images.pending_types.borrow().len(),
+        );
+        let generation = self.images.generation.get();
+        let pixels = self.images.pixel_size.get() as u32;
+        let mut types = types.into_iter().collect::<Vec<_>>();
+        types.sort_unstable_by_key(|(_, count)| std::cmp::Reverse(*count));
+        for (ext, _) in types {
+            if available == 0 {
                 break;
             }
-            let key = (tab, epoch, pos);
-            if self.images.pending.borrow().contains(&key) {
+            if self.images.type_icons.borrow().contains_key(&ext)
+                || !self.images.pending_types.borrow_mut().insert(ext.clone())
+            {
                 continue;
             }
-            if let Some(r) = self.record(pos) {
-                let ekey = (
-                    r.source.id.clone(),
-                    r.row.entry.clone(),
-                    r.row.size.clone(),
-                    r.row.modified.clone(),
-                );
-                if self.images.entry_icons.borrow().contains_key(&ekey) {
-                    continue;
-                }
-                self.images.pending.borrow_mut().insert(key);
-                requests.push((key, ekey, r));
-            }
-        }
-        let generation = self.images.generation.get();
-        let pixel_size = self.images.pixel_size.get();
-        for (key, ekey, record) in requests {
-            let request = self.image_id("row");
+            available -= 1;
             let visuals = self.visuals.clone();
-            let paths = self.paths();
+            let folder = ext == "/";
+            let name = if folder || ext.is_empty() {
+                "file".into()
+            } else {
+                format!("file.{ext}")
+            };
             self.spawn(
                 async move {
-                    let folder = record.row.kind == "folder";
-                    let kind = if size > 18 && !folder {
-                        Kind::Thumbnail
-                    } else {
-                        Kind::Icon
-                    };
-                    let mut image = if record.online || matches!(kind, Kind::Thumbnail) {
-                        visuals::preview(
-                            &visuals,
-                            paths,
-                            request,
-                            record.reference,
-                            kind,
-                            (pixel_size as u32).min(if matches!(kind, Kind::Icon) {
-                                256
-                            } else {
-                                1024
-                            }),
-                            Arc::new(|_| {}),
-                        )
+                    let image = visuals::type_icon(&visuals, name, folder, pixels.min(256))
                         .await
-                        .ok()
-                    } else {
-                        None
-                    };
-                    if image.as_ref().is_none_or(|i| i.data_url.is_none()) {
-                        image = visuals::type_icon(
-                            &visuals,
-                            record.row.name,
-                            folder,
-                            (pixel_size as u32).min(256),
-                        )
-                        .await
-                        .ok();
-                    }
-                    image.and_then(|image| raster(&image).ok().flatten())
+                        .ok()?;
+                    raster(&image).ok().flatten()
                 },
                 move |app, raster| {
                     if generation != app.images.generation.get() {
                         return;
                     }
-                    app.images.pending.borrow_mut().remove(&key);
-                    if app.images.entry_icons.borrow().contains_key(&ekey) {
+                    app.images.pending_types.borrow_mut().remove(&ext);
+                    let index = app.add_raster(raster);
+                    app.images.type_icons.borrow_mut().insert(ext, index);
+                    app.queue_images();
+                },
+            );
+        }
+        for (key, record) in records {
+            if available == 0 {
+                break;
+            }
+            let ekey = entry_key(&record);
+            if self.images.entry_icons.borrow().contains_key(&ekey)
+                || self.images.pending.borrow().contains_key(&key)
+            {
+                continue;
+            }
+            available -= 1;
+            let request = self.image_id("row");
+            self.images
+                .pending
+                .borrow_mut()
+                .insert(key, request.clone());
+            let visuals = self.visuals.clone();
+            let paths = self.paths();
+            let kind = if size > 18 && record.row.kind != "folder" {
+                Kind::Thumbnail
+            } else {
+                Kind::Icon
+            };
+            let limit = if matches!(kind, Kind::Icon) {
+                256
+            } else {
+                1024
+            };
+            let id = request.clone();
+            self.spawn(
+                async move {
+                    let image = visuals::preview(
+                        &visuals,
+                        paths,
+                        request,
+                        record.reference,
+                        kind,
+                        pixels.min(limit),
+                        Arc::new(|_| {}),
+                    )
+                    .await
+                    .ok()?;
+                    raster(&image).ok().flatten()
+                },
+                move |app, raster| {
+                    if generation != app.images.generation.get()
+                        || app.images.pending.borrow().get(&key) != Some(&id)
+                    {
                         return;
                     }
-                    let background = app.theme.borrow().palette.content_bg;
-                    let index = raster
-                        .and_then(|p| bitmap(&p, pixel_size, background).ok())
-                        .map_or(0, |bm| {
-                            // SAFETY: The image list copies the bitmap before the owned bitmap is deleted.
-                            unsafe {
-                                let list = app.images.list.get();
-                                let index =
-                                    if let Some(slot) = app.images.free_slots.borrow_mut().pop() {
-                                        if ImageList_Replace(list, slot, bm, None).as_bool() {
-                                            slot
-                                        } else {
-                                            0
-                                        }
-                                    } else {
-                                        ImageList_Add(list, bm, None)
-                                    };
-                                let _ = DeleteObject(bm.into());
-                                index.max(0)
-                            }
-                        });
-                    app.images.entry_icons.borrow_mut().insert(ekey, index);
-                    let active = {
-                        let tabs = app.tabs.borrow();
-                        tabs.active().id == key.0
-                    };
-                    if active && index > 0 && app.row_image(key.2) == index {
-                        send(app.list, LVM_REDRAWITEMS, key.2, key.2 as isize);
+                    app.images.pending.borrow_mut().remove(&key);
+                    app.queue_images();
+                    if app.images.entry_icons.borrow().contains_key(&ekey)
+                        || !{
+                            let tabs = app.tabs.borrow();
+                            (tabs.active().id, tabs.active().epoch) == (key.0, key.1)
+                        }
+                        || app.record(key.2).is_none_or(|r| entry_key(&r) != ekey)
+                    {
+                        return;
                     }
+                    let index = app.add_raster(raster);
+                    app.images.entry_icons.borrow_mut().insert(ekey, index);
                 },
             );
         }
@@ -517,8 +777,7 @@ impl Desktop {
             .flatten();
         let next_identity = record.as_ref().map(|r| {
             (
-                r.source.id.clone(),
-                r.row.entry.clone(),
+                entry_key(r),
                 r.row.size.clone(),
                 r.row.modified.clone(),
                 r.connection.clone(),

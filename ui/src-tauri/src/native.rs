@@ -43,6 +43,7 @@ use windows::Win32::{
 };
 
 const DRAIN: u32 = WM_APP + 10;
+const LOAD_IMAGES: u32 = WM_APP + 12;
 const TRAY: u32 = WM_APP + 11;
 const TICK: usize = 1;
 const DEBOUNCE: usize = 2;
@@ -885,6 +886,10 @@ impl Desktop {
             }
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
                 self.apply_theme();
+                if message == WM_SETTINGCHANGE {
+                    self.refresh_image_backgrounds();
+                    self.queue_images();
+                }
                 return None;
             }
             WM_CTLCOLORSTATIC if HWND(l.0 as *mut _) == self.empty_text => {
@@ -925,7 +930,10 @@ impl Desktop {
                 limits.ptMinTrackSize.y = theme::scale_px(400, dpi);
                 return Some(0);
             }
-            WM_SIZE => self.layout(),
+            WM_SIZE => {
+                self.layout();
+                self.queue_images();
+            }
             WM_DPICHANGED => {
                 let dpi = (w.0 & 0xffff) as u32;
                 // SAFETY: WM_DPICHANGED supplies a recommended window rectangle.
@@ -936,6 +944,7 @@ impl Desktop {
                     self.init_tree_icons();
                     let layout = self.tabs.borrow().active().layout.clone();
                     self.set_view(layout);
+                    self.queue_images();
                 }
                 place(
                     self.hwnd,
@@ -985,6 +994,7 @@ impl Desktop {
                 self.update_menu();
                 self.populate_filter_menu(HMENU(w.0 as *mut _));
             }
+            LOAD_IMAGES => self.load_images(),
             DRAIN => {
                 while let Ok(callback) = self.receiver.try_recv() {
                     callback(self);
