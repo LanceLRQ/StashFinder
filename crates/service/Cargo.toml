@@ -21,6 +21,7 @@ tempfile.workspace = true
 rusqlite = { version = "=0.41.1", features = ["bundled"] }
 
 [features]
+query-bench = ["stashfinder-store/query-bench"]
 memory-index-bench = ["stashfinder-store/memory-index-bench"]
 deferred-mft-bench = ["memory-index-bench", "stashfinder-windows/mft-prototype"]
 

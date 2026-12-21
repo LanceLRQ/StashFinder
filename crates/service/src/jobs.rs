@@ -64,18 +64,25 @@ impl Indexes {
         let startup = runner.startup();
         let mailbox = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
         let work_mailbox = mailbox.clone();
-        thread::spawn(move || {
+        // A duplicate search must not block ordinary lookups in other windows.
+        let work = move |ordinary: bool| {
             loop {
                 let job = {
                     let (lock, wake) = &*work_mailbox;
                     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while state.jobs.is_empty() && !state.stop {
+                    loop {
+                        if state.stop {
+                            return;
+                        }
+                        if let Some(i) = state
+                            .jobs
+                            .iter()
+                            .position(|job| job.query.duplicate().is_empty() == ordinary)
+                        {
+                            break state.jobs.remove(i).expect("queued job");
+                        }
                         state = wake.wait(state).unwrap_or_else(|e| e.into_inner());
                     }
-                    if state.stop {
-                        return;
-                    }
-                    state.jobs.pop_front().expect("job checked")
                 };
                 let mut unavailable = Vec::new();
                 let result = (|| -> Result<ResultSet> {
@@ -179,7 +186,11 @@ impl Indexes {
                     current.finished.notify_waiters();
                 }
             }
-        });
+        };
+        for ordinary in [true, false] {
+            let worker = work.clone();
+            thread::spawn(move || worker(ordinary));
+        }
         Self {
             selection,
             runner,
@@ -411,7 +422,7 @@ impl Indexes {
             assets,
             cancel,
         });
-        self.mailbox.1.notify_one();
+        self.mailbox.1.notify_all();
         Ok(id)
     }
     pub fn cancel_search(&self, id: u64) {
@@ -528,7 +539,7 @@ impl Drop for Indexes {
         for state in mailbox.searches.values() {
             state.cancel.store(true, Ordering::Release);
         }
-        self.mailbox.1.notify_one();
+        self.mailbox.1.notify_all();
     }
 }
 
@@ -536,6 +547,101 @@ impl Drop for Indexes {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(feature = "query-bench")]
+    #[test]
+    fn ordinary_query_finishes_while_duplicate_groups_are_still_building() -> Result<()> {
+        use stashfinder_core::assets::*;
+        use std::time::Instant;
+        let dir = tempfile::tempdir()?;
+        let mut catalog = Catalog::open(dir.path())?;
+        let disk = Observation {
+            candidate_id: "fixture".into(),
+            disk_number: None,
+            model: None,
+            disk_bytes: None,
+            partition_bytes: None,
+            volume_label: None,
+            mounts: vec![],
+            capacity: None,
+            error: None,
+            identity: Identity {
+                layout: Layout::Gpt {
+                    disk: "disk".into(),
+                    partition: "fixture".into(),
+                },
+                filesystem: Some("NTFS".into()),
+                serial: Some(Serial {
+                    source: "ntfs64".into(),
+                    value: "1".into(),
+                }),
+            },
+        };
+        let registration = catalog.prepare(&disk, "fixture")?;
+        catalog.finish(&registration.partition_id)?;
+        let jobs = Indexes::start(dir.path().to_owned());
+        let mut snapshot = Snapshot::default();
+        let sources = stashfinder_store::search::query::synthetic_sources(1_000_000);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !jobs.runner.ready() {
+            ensure!(Instant::now() < deadline, "index startup timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+        for source in sources {
+            let mut row = registration.clone();
+            row.partition_id = source.id.clone();
+            row.filesystem_id = source.filesystem;
+            row.state = "ready".into();
+            jobs.runner
+                .caches()
+                .lock()
+                .unwrap()
+                .insert(source.id, source.index);
+            snapshot.assets.push(Asset {
+                registration: row,
+                connection: "offline".into(),
+                mounts: vec![],
+                error: None,
+                capacity_error: None,
+            });
+        }
+        let start = |text: &str| {
+            jobs.search(
+                SearchRequest {
+                    text: text.into(),
+                    names_only: false,
+                    partitions: vec![],
+                    replaces: None,
+                    filesystem_id: None,
+                    options: Default::default(),
+                },
+                &snapshot,
+            )
+        };
+        let timer = Instant::now();
+        let heavy = start("dupe:name;size")?;
+        let quick = start("rare-00000001")?;
+        let wait = |id| -> Result<usize> {
+            loop {
+                let page = jobs.page(id, 0)?;
+                if page.done {
+                    return Ok(page.total);
+                }
+                ensure!(timer.elapsed() < Duration::from_secs(30), "query timed out");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        assert_eq!(wait(quick)?, 1);
+        let elapsed = timer.elapsed();
+        let blocked = jobs.page(heavy, 0)?.done;
+        assert_eq!(wait(heavy)?, 999_999);
+        eprintln!(
+            "ordinary query {elapsed:?}, both queries {:?}",
+            timer.elapsed()
+        );
+        assert!(!blocked, "ordinary query waited for all duplicate groups");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn waiters_receive_completion_and_cancellation_without_polling() {
