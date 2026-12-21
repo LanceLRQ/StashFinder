@@ -34,8 +34,8 @@ pub(super) struct Images {
     size: Cell<i32>,
     pixel_size: Cell<i32>,
     generation: Cell<u64>,
-    rows: RefCell<HashMap<Key, i32>>,
     entry_icons: RefCell<HashMap<EntryIconKey, i32>>,
+    free_slots: RefCell<Vec<i32>>,
     pending: RefCell<HashSet<Key>>,
     bitmap: Cell<HBITMAP>,
     preview_raster: RefCell<Option<Raster>>,
@@ -226,9 +226,7 @@ impl Desktop {
     }
     pub(super) fn set_images(&self, size: i32) {
         let pixel_size = theme::scale_px(size, self.theme.borrow().dpi);
-        let reset = self.images.size.get() != size
-            || self.images.pixel_size.get() != pixel_size
-            || self.images.rows.borrow().len() >= 384;
+        let reset = self.images.size.get() != size || self.images.pixel_size.get() != pixel_size;
         if !reset {
             return;
         }
@@ -262,7 +260,7 @@ impl Desktop {
         self.images
             .generation
             .set(self.images.generation.get().wrapping_add(1));
-        self.images.rows.borrow_mut().clear();
+        self.images.free_slots.borrow_mut().clear();
         self.images.entry_icons.borrow_mut().clear();
         self.images.pending.borrow_mut().clear();
         if !next.is_invalid() {
@@ -277,14 +275,6 @@ impl Desktop {
     pub(super) fn row_image(&self, row: usize) -> i32 {
         if self.images.size.get() == 0 {
             return -1;
-        }
-        let (tab_id, epoch) = {
-            let tabs = self.tabs.borrow();
-            let tab = tabs.active();
-            (tab.id, tab.epoch)
-        };
-        if let Some(&idx) = self.images.rows.borrow().get(&(tab_id, epoch, row)) {
-            return idx;
         }
         if let Some(record) = self.record(row) {
             let ekey = (
@@ -328,15 +318,25 @@ impl Desktop {
         if size == 0 || self.images.list.get().is_invalid() {
             return;
         }
-        if self.images.rows.borrow().len() >= 384 {
-            self.set_images(size);
-        }
         let (tab, epoch) = {
             let tabs = self.tabs.borrow();
             (tabs.active().id, tabs.active().epoch)
         };
         let (start, end) = self.visible_range();
         let total = send(self.list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
+        if self.images.entry_icons.borrow().len() >= 384 {
+            // Keep the image list attached and recycle only slots outside the viewport.
+            let visible: HashSet<_> = (start..end.min(total))
+                .map(|row| self.row_image(row))
+                .collect();
+            self.images.entry_icons.borrow_mut().retain(|_, index| {
+                if *index > 0 && !visible.contains(index) {
+                    self.images.free_slots.borrow_mut().push(*index);
+                    return false;
+                }
+                *index > 0
+            });
+        }
         let available = 6_usize.saturating_sub(self.images.pending.borrow().len());
         let mut requests = vec![];
         for pos in start..end.min(total) {
@@ -344,9 +344,7 @@ impl Desktop {
                 break;
             }
             let key = (tab, epoch, pos);
-            if self.images.rows.borrow().contains_key(&key)
-                || self.images.pending.borrow().contains(&key)
-            {
+            if self.images.pending.borrow().contains(&key) {
                 continue;
             }
             if let Some(r) = self.record(pos) {
@@ -356,8 +354,7 @@ impl Desktop {
                     r.row.size.clone(),
                     r.row.modified.clone(),
                 );
-                if let Some(&cached_idx) = self.images.entry_icons.borrow().get(&ekey) {
-                    self.images.rows.borrow_mut().insert(key, cached_idx);
+                if self.images.entry_icons.borrow().contains_key(&ekey) {
                     continue;
                 }
                 self.images.pending.borrow_mut().insert(key);
@@ -414,24 +411,36 @@ impl Desktop {
                         return;
                     }
                     app.images.pending.borrow_mut().remove(&key);
+                    if app.images.entry_icons.borrow().contains_key(&ekey) {
+                        return;
+                    }
                     let background = app.theme.borrow().palette.content_bg;
                     let index = raster
                         .and_then(|p| bitmap(&p, pixel_size, background).ok())
                         .map_or(0, |bm| {
                             // SAFETY: The image list copies the bitmap before the owned bitmap is deleted.
                             unsafe {
-                                let index = ImageList_Add(app.images.list.get(), bm, None);
+                                let list = app.images.list.get();
+                                let index =
+                                    if let Some(slot) = app.images.free_slots.borrow_mut().pop() {
+                                        if ImageList_Replace(list, slot, bm, None).as_bool() {
+                                            slot
+                                        } else {
+                                            0
+                                        }
+                                    } else {
+                                        ImageList_Add(list, bm, None)
+                                    };
                                 let _ = DeleteObject(bm.into());
                                 index.max(0)
                             }
                         });
-                    app.images.rows.borrow_mut().insert(key, index);
                     app.images.entry_icons.borrow_mut().insert(ekey, index);
                     let active = {
                         let tabs = app.tabs.borrow();
-                        (tabs.active().id, tabs.active().epoch) == (key.0, key.1)
+                        tabs.active().id == key.0
                     };
-                    if active {
+                    if active && index > 0 && app.row_image(key.2) == index {
                         send(app.list, LVM_REDRAWITEMS, key.2, key.2 as isize);
                     }
                 },

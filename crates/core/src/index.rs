@@ -23,7 +23,7 @@ pub struct IndexStatus {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchRow {
     pub entry: Vec<u8>,
     pub parent: Vec<u8>,

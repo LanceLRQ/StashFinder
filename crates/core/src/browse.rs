@@ -39,7 +39,7 @@ pub struct DirectoryRequest {
     pub filter: Option<Box<FileFilter>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ancestor {
     pub entry: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

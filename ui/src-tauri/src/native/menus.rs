@@ -311,12 +311,12 @@ impl Desktop {
                             if let Some(d) = b.directory.as_mut()
                                 && let Some((i, row)) = directory_rows.pop()
                             {
-                                files::add_rows(&mut d.records, i, vec![row]);
+                                files::add_rows(&mut d.records, i, vec![row], None);
                             }
                         }
                         Page::Search(s) => {
                             if let Some((i, hit)) = hits.pop() {
-                                files::add_rows(&mut s.rows, i, vec![hit]);
+                                files::add_rows(&mut s.rows, i, vec![hit], None);
                             }
                         }
                         _ => return,

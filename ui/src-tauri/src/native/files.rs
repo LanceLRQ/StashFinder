@@ -268,10 +268,10 @@ impl Desktop {
         }
         let removed = self.tabs.borrow_mut().close(index);
         if let Some(tab) = removed {
-            if let Page::Search(s) = tab.pane
-                && let Some(id) = s.id
-            {
-                self.cancel_snapshot(id);
+            if let Page::Search(s) = tab.pane {
+                for id in s.id.into_iter().chain(s.pending_id) {
+                    self.cancel_snapshot(id);
+                }
             }
             self.rebuild_tabs();
             self.present(true);
@@ -289,10 +289,11 @@ impl Desktop {
             .borrow()
             .items
             .iter()
-            .filter_map(|t| match &t.pane {
-                Page::Search(s) => s.id,
-                _ => None,
+            .flat_map(|t| match &t.pane {
+                Page::Search(s) => [s.id, s.pending_id],
+                _ => [None, None],
             })
+            .flatten()
             .collect::<Vec<_>>();
         if !ids.is_empty() {
             self.runtime.block_on(async {
@@ -545,10 +546,11 @@ impl Desktop {
         self.update_menu();
     }
     /// Silently refreshes list rows, selection, breadcrumbs, and status without rebuilding columns, tree, or layout.
-    pub(super) fn present_in_place(&self, restore_selection: bool) {
+    fn present_in_place(&self, restore_selection: bool, changed: Vec<Range<usize>>) {
         if self.changing.replace(true) {
             return;
         }
+        let mut selection_changed = false;
         let (count, top, status) = {
             let tabs = self.tabs.borrow();
             let tab = tabs.active();
@@ -574,6 +576,7 @@ impl Desktop {
                 let tabs = self.tabs.borrow();
                 let desired = &tabs.active().selected;
                 if self.selection() != *desired {
+                    selection_changed = true;
                     self.apply_selection(desired);
                 }
                 drop(tabs);
@@ -583,20 +586,27 @@ impl Desktop {
                     send(self.list, LVM_ENSUREVISIBLE, target_top, 0);
                 }
             }
-            let (first, end) = self.visible_range();
-            if first < count {
-                send(
-                    self.list,
-                    LVM_REDRAWITEMS,
-                    first,
-                    (end.min(count) - 1) as isize,
-                );
+            for range in &changed {
+                if range.start < count {
+                    send(
+                        self.list,
+                        LVM_REDRAWITEMS,
+                        range.start,
+                        (range.end.min(count) - 1) as isize,
+                    );
+                }
             }
         }
         self.set_status_left(&status);
         self.show_empty_message();
         self.changing.set(false);
-        self.update_preview();
+        if selection_changed
+            || self
+                .single()
+                .is_none_or(|i| changed.iter().any(|range| range.contains(&i)))
+        {
+            self.update_preview();
+        }
         self.update_menu();
     }
     pub(super) fn show_search_scope(&self) {
@@ -1294,21 +1304,15 @@ impl Desktop {
             return;
         };
         let mut request = search.request.clone();
-        request.replaces = search
-            .id
-            .take()
-            .filter(|id| self.exported_snapshot.get() != Some(*id));
-        search.total = 0;
-        search.rows.clear();
+        request.replaces = search.pending_id.take();
         tab.epoch += 1;
         tab.index_dirty = false;
         let (id, epoch) = (tab.id, tab.epoch);
         tab.pending = true;
-        tab.selected = Selection::None;
-        tab.top = 0;
         tab.status = "正在搜索…".into();
         drop(tabs);
-        self.present(false);
+        self.set_status_left("正在搜索…");
+        self.show_empty_message();
         self.spawn(start_query(request), move |app, started| {
             let mut tabs = app.tabs.borrow_mut();
             let active = tabs.active().id == id;
@@ -1324,12 +1328,17 @@ impl Desktop {
             };
             match started {
                 Ok(snapshot) => {
-                    s.id = Some(snapshot);
+                    s.pending_id = Some(snapshot);
                     drop(tabs);
                     app.fetch_search(id, epoch, snapshot, 0..96);
                 }
                 Err(error) => {
                     tab.pending = false;
+                    if let Some(previous) = s.id.take() {
+                        app.cancel_snapshot(previous);
+                    }
+                    s.total = 0;
+                    s.rows.clear();
                     tab.status = format!("无法完成搜索：{error:#}");
                     drop(tabs);
                     if active {
@@ -1345,6 +1354,9 @@ impl Desktop {
         let (top, end) = self.visible_range();
         let mut tabs = self.tabs.borrow_mut();
         let tab = tabs.active_mut();
+        if tab.pending {
+            return;
+        }
         let Page::Search(search) = &tab.pane else {
             return;
         };
@@ -1360,12 +1372,12 @@ impl Desktop {
         tab.pending = true;
         tab.index_dirty = false;
         drop(tabs);
-        self.status("正在刷新搜索结果…");
         self.spawn(
             async move {
                 let snapshot = start_query(request).await?;
                 let fresh = async {
-                    let (meta, first) = read_search(snapshot, 0..96).await?;
+                    let page_size = (end - top).max(96) + 24;
+                    let (meta, first) = read_search(snapshot, 0..page_size).await?;
                     let selected = if let Some(offset) = selected {
                         match runtime::request(Action::SearchReselect {
                             id: snapshot,
@@ -1380,17 +1392,27 @@ impl Desktop {
                     } else {
                         None
                     };
-                    let offset = selected
-                        .unwrap_or(top)
-                        .min(meta.total.saturating_sub(1))
-                        .saturating_sub(16);
-                    let end = offset + (end - top).max(96);
+                    let offset = top
+                        .min(meta.total.saturating_sub(page_size))
+                        .saturating_sub(12);
+                    let end = offset + page_size;
                     let rows = if offset == 0 || meta.total == 0 {
                         first
                     } else {
                         read_search(snapshot, offset..end).await?.1
                     };
-                    Ok::<_, anyhow::Error>((snapshot, meta, offset, rows, selected))
+                    let focus = if let Some(i) = selected
+                        && !(offset..offset + rows.len()).contains(&i)
+                    {
+                        read_search(snapshot, i..i + 1)
+                            .await?
+                            .1
+                            .pop()
+                            .map(|row| (i, row))
+                    } else {
+                        None
+                    };
+                    Ok::<_, anyhow::Error>((snapshot, meta, offset, rows, selected, focus))
                 }
                 .await;
                 if fresh.is_err() {
@@ -1399,8 +1421,8 @@ impl Desktop {
                 fresh
             },
             move |app, result| {
-                let old_selection = app.single();
-                let visible_top = app.visible_range().0;
+                let live_selection = app.selection();
+                let (visible_top, visible_end) = app.visible_range();
                 let mut tabs = app.tabs.borrow_mut();
                 let active = tabs.active().id == id;
                 let Some(tab) = tabs.get(id).filter(|tab| tab.epoch == epoch) else {
@@ -1414,55 +1436,38 @@ impl Desktop {
                     return;
                 };
                 tab.pending = false;
-                let mut visual_changed = true;
+                let mut dirty = Vec::new();
                 match result {
-                    Ok((snapshot, meta, offset, rows, new_selection)) => {
-                        let next_status = search_summary(&meta);
+                    Ok((snapshot, meta, offset, rows, new_selection, focus)) => {
+                        let original =
+                            selected.map_or(Selection::None, |i| Selection::Positions(vec![i]));
+                        if active && (visible_top != top || live_selection != original) {
+                            tab.index_dirty = true;
+                            drop(tabs);
+                            app.cancel_snapshot(snapshot);
+                            return;
+                        }
+                        dirty = changed_rows(
+                            visible_top..visible_end + 1,
+                            &s.rows,
+                            offset,
+                            &rows,
+                            same_hit,
+                        );
                         s.incomplete = !meta.unavailable.is_empty();
-                        let same_visible = s.total == meta.total
-                            && s.groups == meta.groups
-                            && tab.status == next_status
-                            && rows.iter().enumerate().all(|(i, row)| {
-                                s.rows.get(&(offset + i)).is_some_and(|old| {
-                                    old.partition_id == row.partition_id
-                                        && old.file.entry == row.file.entry
-                                        && old.file.name == row.file.name
-                                        && old.file.size == row.file.size
-                                        && old.file.modified == row.file.modified
-                                        && old.connection == row.connection
-                                        && old.partial == row.partial
-                                        && old.needs_validation == row.needs_validation
-                                        && old.indexed_at == row.indexed_at
-                                        && old.duplicate_group == row.duplicate_group
-                                })
-                            });
                         s.id = Some(snapshot);
                         s.total = meta.total;
                         s.groups = meta.groups;
                         s.rows.clear();
-                        add_rows(&mut s.rows, offset, rows);
-                        let live_top = if active { visible_top } else { tab.top };
-                        tab.top = if live_top == top {
-                            new_selection.unwrap_or(live_top)
-                        } else {
-                            live_top
+                        add_rows(&mut s.rows, offset, rows, None);
+                        if let Some((i, row)) = focus {
+                            s.rows.insert(i, row);
                         }
-                        .min(meta.total.saturating_sub(1));
-                        let next_sel = if (!active || old_selection == selected)
-                            && let Some(row) = new_selection
-                        {
-                            Selection::Positions(vec![row])
-                        } else {
-                            Selection::None
-                        };
-                        let same_selection = tab.selected == next_sel;
-                        tab.selected = next_sel;
-                        tab.status = next_status;
-                        visual_changed = !(same_visible && same_selection);
-                        app.spawn(
-                            runtime::request(Action::SearchCancel { id: previous }),
-                            |_, _| {},
-                        );
+                        tab.top = top.min(meta.total.saturating_sub(1));
+                        tab.selected = new_selection
+                            .map_or(Selection::None, |row| Selection::Positions(vec![row]));
+                        tab.status = search_summary(&meta);
+                        app.cancel_snapshot(previous);
                     }
                     Err(error) => {
                         s.incomplete = true;
@@ -1470,14 +1475,15 @@ impl Desktop {
                     }
                 }
                 drop(tabs);
-                if active && visual_changed {
-                    app.present_in_place(true);
+                if active {
+                    app.present_in_place(true, dirty);
                 }
             },
         );
     }
     fn fetch_search(&self, id: TabId, epoch: u64, snapshot: u64, range: Range<usize>) {
         self.spawn(read_search(snapshot, range.clone()), move |app, result| {
+            let (top, end) = app.visible_range();
             let mut tabs = app.tabs.borrow_mut();
             let active = tabs.active().id == id;
             let Some(tab) = tabs.get(id).filter(|t| t.epoch == epoch) else {
@@ -1487,12 +1493,35 @@ impl Desktop {
                 return;
             };
             tab.pending = false;
+            let reset = search.pending_id.take() == Some(snapshot);
+            let mut dirty = Vec::new();
+            if reset {
+                if let Some(previous) = search.id.replace(snapshot) {
+                    app.cancel_snapshot(previous);
+                }
+                tab.selected = Selection::None;
+                tab.top = 0;
+            }
             match result {
                 Ok((meta, rows)) => {
+                    let visible = if reset {
+                        0..end - top + 1
+                    } else {
+                        top..end + 1
+                    };
+                    dirty = changed_rows(visible, &search.rows, range.start, &rows, same_hit);
+                    if reset {
+                        search.rows.clear();
+                    }
                     search.total = meta.total;
                     search.groups = meta.groups;
                     search.incomplete = !meta.unavailable.is_empty();
-                    add_rows(&mut search.rows, range.start, rows);
+                    add_rows(
+                        &mut search.rows,
+                        range.start,
+                        rows,
+                        active.then(|| app.single()).flatten(),
+                    );
                     tab.status = search_summary(&meta);
                 }
                 Err(error) => {
@@ -1505,7 +1534,10 @@ impl Desktop {
             }
             drop(tabs);
             if active {
-                app.present(false);
+                app.present_in_place(reset, dirty);
+                if reset {
+                    app.sync_sort_header();
+                }
             }
         });
     }
@@ -1638,12 +1670,17 @@ impl Desktop {
         tab.pending = true;
         tab.index_dirty = false;
         let (id, epoch) = (tab.id, tab.epoch);
-        let top = send(self.list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+        let (top, end) = self.visible_range();
         tab.top = top;
         tab.selected = selection;
         browse.reveal = focus;
         drop(tabs);
-        self.fetch_directory(id, epoch, request, 0..top.min(450) + 96);
+        self.fetch_directory(
+            id,
+            epoch,
+            request,
+            top.saturating_sub(12)..end.max(top + 96) + 12,
+        );
     }
     fn fetch_directory(
         &self,
@@ -1665,8 +1702,9 @@ impl Desktop {
             None
         };
         self.spawn(
-            directory_with_focus(request, range.end, reveal),
+            directory_with_focus(request, range, reveal),
             move |app, result| {
+                let (top, end) = app.visible_range();
                 let mut tabs = app.tabs.borrow_mut();
                 let active = tabs.active().id == id;
                 let Some(tab) = tabs.get(id).filter(|t| t.epoch == epoch) else {
@@ -1677,6 +1715,11 @@ impl Desktop {
                 };
                 tab.pending = false;
                 let navigating = b.navigation.is_some();
+                let refreshing = initial && !navigating && b.directory.is_some();
+                if active && refreshing && (top != tab.top || app.selection() != tab.selected) {
+                    tab.index_dirty = true;
+                    return;
+                }
                 if navigating {
                     b.finish_navigation(result.is_ok());
                     if let Err(error) = &result {
@@ -1696,9 +1739,10 @@ impl Desktop {
                     tab.top = 0;
                     tab.index_dirty = false;
                 }
-                let mut visual_changed = true;
+                let mut dirty = Vec::new();
+                let mut tree_changed = false;
                 match result {
-                    Ok((meta, rows, revealed)) => {
+                    Ok((offset, meta, rows, revealed)) => {
                         b.stale = false;
                         let mut next_status = format!("{} 个项目", meta.total);
                         if meta.partial {
@@ -1707,37 +1751,29 @@ impl Desktop {
                         if meta.needs_validation {
                             next_status.push_str(" · 索引待校验");
                         }
-                        let same_directory = initial
-                            && b.directory.as_ref().is_some_and(|prev| {
-                                prev.generation == meta.generation
-                                    && prev.location == meta.location
-                                    && prev.total == meta.total
-                                    && prev.partial == meta.partial
-                                    && tab.status == next_status
-                                    && rows.iter().enumerate().all(|(i, row)| {
-                                        prev.records.get(&(range.start + i)).is_some_and(|old| {
-                                            old.entry == row.entry
-                                                && old.name == row.name
-                                                && old.size == row.size
-                                                && old.modified == row.modified
-                                                && old.kind == row.kind
-                                        })
-                                    })
-                            });
-                        if same_directory {
-                            if let Some(d) = b.directory.as_mut() {
-                                d.revision = meta.revision;
-                                d.indexed_at = meta.indexed_at;
-                                d.needs_validation = meta.needs_validation;
-                                add_rows(&mut d.records, range.start, rows);
-                            }
-                            visual_changed = false;
+                        let visible = if initial && !refreshing {
+                            0..end - top + 1
                         } else {
-                            if initial {
-                                b.directory = None;
-                                tab.selected = Selection::None;
-                            }
-                            let d = b.directory.get_or_insert_with(|| Directory {
+                            top..end + 1
+                        };
+                        let old = b.directory.as_ref();
+                        tree_changed = initial
+                            && old.is_none_or(|d| {
+                                d.location != meta.location
+                                    || d.generation != meta.generation
+                                    || d.ancestors != meta.ancestors
+                            });
+                        dirty = if let Some(prev) = old
+                            && !tree_changed
+                        {
+                            changed_rows(visible, &prev.records, offset, &rows, PartialEq::eq)
+                        } else {
+                            vec![visible]
+                        };
+                        if initial {
+                            tab.selected = Selection::None;
+                            tab.top = tab.top.min(meta.total.saturating_sub(1));
+                            b.directory = Some(Directory {
                                 generation: meta.generation,
                                 revision: meta.revision,
                                 location: meta.location,
@@ -1748,14 +1784,23 @@ impl Desktop {
                                 indexed_at: meta.indexed_at,
                                 needs_validation: meta.needs_validation,
                             });
-                            add_rows(&mut d.records, range.start, rows);
+                        }
+                        if let Some(d) = &mut b.directory {
+                            add_rows(
+                                &mut d.records,
+                                offset,
+                                rows,
+                                active.then(|| app.single()).flatten(),
+                            );
                             if let Some((index, row)) = revealed {
                                 d.records.insert(index, row);
-                                tab.top = index;
+                                if !refreshing {
+                                    tab.top = index;
+                                }
                                 tab.selected = Selection::Positions(vec![index]);
                             }
-                            tab.status = next_status;
                         }
+                        tab.status = next_status;
                     }
                     Err(error) => {
                         b.stale = b.directory.is_some();
@@ -1770,9 +1815,9 @@ impl Desktop {
                 if navigating {
                     app.rebuild_tabs();
                 }
-                if active && visual_changed {
-                    app.present_in_place(initial);
-                    if initial {
+                if active {
+                    app.present_in_place(initial, dirty);
+                    if tree_changed {
                         app.sync_tree_location();
                     }
                 }
@@ -2079,22 +2124,32 @@ impl Drop for Desktop {
 
 async fn directory_with_focus(
     mut request: DirectoryRequest,
-    end: usize,
+    range: Range<usize>,
     focus: Option<Vec<u8>>,
 ) -> Result<(
+    usize,
     DirectoryPage,
     Vec<stashfinder_core::index::SearchRow>,
     Option<(usize, stashfinder_core::index::SearchRow)>,
 )> {
-    let (meta, rows) = read_directory(request.clone(), end).await?;
+    let mut start = range.start;
+    if start > 0 && request.revision.is_none() {
+        // Pin the revision with the first page, then jump directly to the viewport.
+        let (first, _) = read_directory(request.clone(), 1).await?;
+        start = start.min(first.total.saturating_sub(range.len()));
+        request.generation = Some(first.generation);
+        request.revision = Some(first.revision);
+        request.offset = start as u32;
+    }
+    let (meta, rows) = read_directory(request.clone(), start + range.len()).await?;
     let mut match_row = None;
     if let Some(focus) = focus {
         if let Some((index, row)) = rows.iter().enumerate().find(|(_, row)| row.entry == focus) {
-            match_row = Some((index, row.clone()));
+            match_row = Some((start + index, row.clone()));
         } else {
             request.generation = Some(meta.generation.clone());
             request.revision = Some(meta.revision.clone());
-            let mut next = meta.next;
+            let mut next = if start > 0 { Some(0) } else { meta.next };
             while let Some(offset) = next {
                 request.offset = offset;
                 let (page, rows) = read_directory(request.clone(), offset as usize + 96).await?;
@@ -2110,7 +2165,7 @@ async fn directory_with_focus(
             }
         }
     }
-    Ok((meta, rows, match_row))
+    Ok((start, meta, rows, match_row))
 }
 
 fn search_scopes(
@@ -2156,6 +2211,44 @@ fn search_scopes(
     (choices, selected)
 }
 
+fn same_hit(old: &SearchHit, new: &SearchHit) -> bool {
+    old.file == new.file
+        && old.partition_id == new.partition_id
+        && old.filesystem_id == new.filesystem_id
+        && old.partition_name == new.partition_name
+        && old.connection == new.connection
+        && old.partial == new.partial
+        && old.needs_validation == new.needs_validation
+        && old.duplicate_group == new.duplicate_group
+        && old.hard_link == new.hard_link
+}
+
+fn changed_rows<T>(
+    visible: Range<usize>,
+    old: &Rows<T>,
+    offset: usize,
+    rows: &[T],
+    same: impl Fn(&T, &T) -> bool,
+) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for i in visible.start.max(offset)..visible.end.min(offset + rows.len()) {
+        if old
+            .get(&i)
+            .is_some_and(|previous| same(previous, &rows[i - offset]))
+        {
+            continue;
+        }
+        if let Some(last) = ranges.last_mut()
+            && last.end == i
+        {
+            last.end += 1;
+        } else {
+            ranges.push(i..i + 1);
+        }
+    }
+    ranges
+}
+
 fn search_summary(page: &SearchPage) -> String {
     let mut label = format!("{} 个结果", page.total);
     if page.groups > 0 {
@@ -2170,8 +2263,13 @@ fn search_summary(page: &SearchPage) -> String {
     label
 }
 
-pub(super) fn add_rows<T>(cache: &mut Rows<T>, offset: usize, rows: Vec<T>) {
-    cache.retain(|index, _| index.abs_diff(offset) < 550);
+pub(super) fn add_rows<T>(
+    cache: &mut Rows<T>,
+    offset: usize,
+    rows: Vec<T>,
+    selected: Option<usize>,
+) {
+    cache.retain(|index, _| Some(*index) == selected || index.abs_diff(offset) < 550);
     cache.extend(
         rows.into_iter()
             .enumerate()
@@ -2422,6 +2520,40 @@ pub(super) fn set_row_state(list: HWND, index: usize, select: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paging_retains_the_offscreen_selection_but_releases_it_after_deselection() {
+        let mut rows = Rows::from([(0, "selected"), (1, "other")]);
+        add_rows(&mut rows, 1700, vec!["visible"], Some(0));
+        assert_eq!(rows, Rows::from([(0, "selected"), (1700, "visible")]));
+        add_rows(&mut rows, 1701, vec!["next"], None);
+        assert!(!rows.contains_key(&0));
+    }
+
+    #[test]
+    fn refreshing_a_snapshot_only_invalidates_changed_visible_files() {
+        let hit: SearchHit = serde_json::from_value(serde_json::json!({
+            "partition_id": "p", "partition_name": "C", "filesystem_id": "fs",
+            "generation": 1, "revision": 4, "indexed_at": 10, "connection": "online",
+            "mounts": [], "hard_link": false, "partial": false, "needs_validation": false,
+            "file": {"entry": [2], "object": [1], "parent": [0], "name": "x", "path": "x",
+                     "kind": "file", "attributes": 0}
+        }))
+        .unwrap();
+        let old: Rows<_> = (10..20).map(|i| (i, hit.clone())).collect();
+        let mut fresh = vec![hit; 10];
+        for hit in &mut fresh {
+            hit.revision += 1;
+            hit.indexed_at = Some(20);
+        }
+        let dirty = |rows: &[SearchHit]| changed_rows(12..18, &old, 10, rows, same_hit);
+        assert!(dirty(&fresh).is_empty());
+        fresh[1].file.size = Some("1".into());
+        fresh[3].file.path = "sub/x".into();
+        fresh[4].file.attributes = 1;
+        fresh[7].needs_validation = true;
+        assert_eq!(dirty(&fresh), vec![13..15, 17..18]);
+    }
 
     #[test]
     fn search_scopes_distinguish_the_folder_from_its_drive() {
