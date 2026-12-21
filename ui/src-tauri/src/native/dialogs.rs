@@ -412,7 +412,6 @@ impl Desktop {
                 );
                 return;
             };
-            search.from_bookmark = true;
             let location = Location {
                 volume,
                 parent: scope.entry,

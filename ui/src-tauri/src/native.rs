@@ -579,6 +579,7 @@ impl Desktop {
             status_left: RefCell::new(String::new()),
             status_right: RefCell::new(String::new()),
             list,
+            scope: flat_button(SCOPE, "全局搜索", ButtonKind::Dropdown, None)?,
             query: make(
                 QUERY,
                 w!("EDIT"),
@@ -587,13 +588,6 @@ impl Desktop {
                 false,
             )?,
             submit: flat_button(SUBMIT, "搜索", ButtonKind::Toolbar, Some(Glyphs::search))?,
-            scope: make(
-                SCOPE,
-                w!("COMBOBOX"),
-                "分区范围",
-                WS_TABSTOP.0 | CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0,
-                false,
-            )?,
             filter: flat_button(FILTER, "筛选器", ButtonKind::Toolbar, Some(Glyphs::filter))?,
             path: make(TAB_POPUP, chrome::BREADCRUMBS_CLASS, "当前位置", 0, false)?,
             back: flat_button(BACK, "后退", ButtonKind::IconOnly, Some(Glyphs::back))?,
@@ -752,7 +746,6 @@ impl Desktop {
         for hwnd in [
             self.tree,
             self.query,
-            self.scope,
             self.task_partition_picker,
             self.status,
         ] {
@@ -808,7 +801,6 @@ impl Desktop {
         theme::configure_tree(self.tree, theme.dpi);
         // Align ComboBox selection box height with 30px Win11 toolbar buttons.
         let combo_h = px(24) as isize;
-        send(self.scope, CB_SETITEMHEIGHT, usize::MAX, combo_h);
         send(
             self.task_partition_picker,
             CB_SETITEMHEIGHT,
@@ -1095,7 +1087,7 @@ impl Desktop {
     fn command(&self, id: usize, event: usize) {
         match id {
             QUERY if event == EN_CHANGE as usize => self.queue_query(),
-            SCOPE if event == CBN_SELCHANGE as usize => self.change_scope(),
+            SCOPE if event == BN_CLICKED as usize => self.change_scope(),
             library::TASK_PARTITION if event == CBN_SELCHANGE as usize => {
                 self.change_task_partition()
             }
@@ -1258,6 +1250,12 @@ impl Desktop {
             (false, false, true, 80) => PREVIEW,
             (false, false, true, k) if k == VK_LEFT.0 => BACK,
             (false, false, true, k) if k == VK_RIGHT.0 => FORWARD,
+            (false, false, _, k) if msg.hwnd == self.scope && k == VK_DOWN.0 => SCOPE,
+            (false, false, false, k)
+                if msg.hwnd == self.scope && (k == VK_RETURN.0 || k == VK_F4.0) =>
+            {
+                SCOPE
+            }
             (false, false, true, k) if k == VK_UP.0 => UP,
             (false, false, false, k)
                 if k == VK_BACK.0
@@ -1427,19 +1425,19 @@ impl Desktop {
             };
         } else if search {
             let flt_w = px(82);
-            let scope_w = px(176);
+            let scope_w = px(124);
             let sub_w = px(68);
+            place(self.scope, pad_x, cy, scope_w, btn_h);
+            let query_left = pad_x + scope_w + gap;
             let mut rx = width - pad_x;
             rx -= flt_w;
             place(self.filter, rx, cy, flt_w, btn_h);
-            rx -= gap + scope_w;
-            place(self.scope, rx, cy + px(1), scope_w, px(220));
-            rx -= px(8) + sub_w;
+            rx -= gap + sub_w;
             place(self.submit, rx, cy, sub_w, btn_h);
             query_frame = RECT {
-                left: pad_x,
+                left: query_left,
                 top: cy,
-                right: (rx - gap).max(pad_x + px(120)),
+                right: (rx - gap).max(query_left + px(120)),
                 bottom: cy + btn_h,
             };
         } else if browse {
@@ -1868,6 +1866,15 @@ impl Desktop {
     }
 
     fn choose_context_menu(&self, items: &[(usize, &str)], point: Option<POINT>) -> Option<usize> {
+        self.choose_menu(items, point, None)
+    }
+
+    fn choose_menu(
+        &self,
+        items: &[(usize, &str)],
+        point: Option<POINT>,
+        checked: Option<usize>,
+    ) -> Option<usize> {
         if items.is_empty() {
             return None;
         }
@@ -1875,12 +1882,14 @@ impl Desktop {
         unsafe {
             let menu = CreatePopupMenu().ok()?;
             for &(id, name) in items {
-                let _ = AppendMenuW(
-                    menu,
-                    if id == 0 { MF_SEPARATOR } else { MF_STRING },
-                    id,
-                    &HSTRING::from(name),
-                );
+                let flags = if id == 0 {
+                    MF_SEPARATOR
+                } else if Some(id) == checked {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(menu, flags, id, &HSTRING::from(name));
             }
             let point = point.unwrap_or_else(|| {
                 let mut p = POINT::default();

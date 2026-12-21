@@ -120,6 +120,7 @@ pub(super) enum ButtonKind {
     Primary,
     Toolbar,
     Outline,
+    Dropdown,
     IconOnly,
     Toggle,
     Pivot,
@@ -1833,7 +1834,7 @@ fn paint_flat_button(app: &Desktop, hwnd: HWND, data: &ButtonData, dc: HDC, rect
                 (p.chrome_bg, None, p.text_muted)
             }
         }
-        ButtonKind::Outline => {
+        ButtonKind::Outline | ButtonKind::Dropdown => {
             if !enabled {
                 (p.preview_bg, Some(p.border), p.text_disabled)
             } else if data.pressed {
@@ -1901,6 +1902,32 @@ fn paint_flat_button(app: &Desktop, hwnd: HWND, data: &ButtonData, dc: HDC, rect
     };
 
     match (data.kind, data.icon) {
+        (ButtonKind::Dropdown, _) => {
+            draw_text(
+                dc,
+                font,
+                &label,
+                RECT {
+                    left: inner.left + px(10),
+                    right: inner.right - px(28),
+                    ..inner
+                },
+                fg,
+                (DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX).0,
+            );
+            draw_text(
+                dc,
+                theme.icon,
+                theme.glyphs.chevron_down(),
+                RECT {
+                    left: inner.right - px(26),
+                    right: inner.right - px(6),
+                    ..inner
+                },
+                p.text_muted,
+                (DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX).0,
+            );
+        }
         (ButtonKind::IconOnly, Some(glyph_fn)) => {
             draw_text(
                 dc,

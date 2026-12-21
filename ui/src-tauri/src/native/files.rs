@@ -344,10 +344,29 @@ impl Desktop {
         browse.reveal = reveal;
         self.open_tab(Page::Browse(Box::new(browse)));
     }
-    pub(super) fn new_search(&self, text: String, location: Option<Location>) {
+    pub(super) fn new_search(&self, text: String, mut location: Option<Location>) {
         let mut search = Search::new(text, &self.preferences.borrow());
-        search.originating = location.clone();
+        if let Some(place) = &mut location
+            && let Page::Browse(browse) = &self.tabs.borrow().active().pane
+            && let Some(directory) = &browse.directory
+            && browse
+                .location()
+                .is_some_and(|p| p.volume.filesystem == place.volume.filesystem)
+            && place.parent.as_ref() == Some(&directory.location)
+        {
+            if directory.ancestors.len() == 1 {
+                place.parent = None;
+            } else {
+                let mut path = place.volume.name.trim_end_matches('\\').to_owned();
+                for ancestor in directory.ancestors.iter().skip(1) {
+                    path.push('\\');
+                    path.push_str(&ancestor.name);
+                }
+                search.origin_path = Some(path);
+            }
+        }
         search.select_scope(location.as_ref(), &self.snapshot.borrow());
+        search.originating = location;
         if let Some(filter) = self.default_filter() {
             apply_file_filter(&mut search.request, filter);
         }
@@ -377,71 +396,52 @@ impl Desktop {
         }
     }
     pub(super) fn change_scope(&self) {
-        let selection = send(self.scope, CB_GETCURSEL, 0, 0);
-        if selection < 0 || self.changing.get() {
+        let (choices, selected) = {
+            let tabs = self.tabs.borrow();
+            let Page::Search(search) = &tabs.active().pane else {
+                return;
+            };
+            let (mut choices, selected) = search_scopes(search, &self.snapshot.borrow());
+            for (label, place) in &mut choices {
+                if place.as_ref().is_some_and(|p| p.parent.is_some())
+                    && let Some(path) = &search.origin_path
+                {
+                    label.push('\t');
+                    label.push_str(path);
+                }
+                *label = label.replace('&', "&&");
+            }
+            (choices, selected)
+        };
+        let mut rect = RECT::default();
+        // SAFETY: The scope button is a live child of this workspace.
+        if unsafe { GetWindowRect(self.scope, &mut rect) }.is_err() {
             return;
         }
-        let (choices, _) = self.search_scopes();
-        let Some((_, scope)) = choices.get(selection as usize) else {
+        let items = choices
+            .iter()
+            .enumerate()
+            .map(|(i, (label, _))| (i + 1, label.as_str()))
+            .collect::<Vec<_>>();
+        let point = POINT {
+            x: rect.left,
+            y: rect.bottom,
+        };
+        let Some(id) = self.choose_menu(&items, Some(point), selected.map(|i| i + 1)) else {
             return;
         };
+        if selected == Some(id - 1) {
+            return;
+        }
+        let (_, scope) = &choices[id - 1];
         let mut tabs = self.tabs.borrow_mut();
         let Page::Search(s) = &mut tabs.active_mut().pane else {
             return;
         };
         s.select_scope(scope.as_ref(), &self.snapshot.borrow());
         drop(tabs);
+        self.show_search_scope();
         self.start_search();
-    }
-    fn search_scopes(&self) -> (Vec<(String, Option<Location>)>, usize) {
-        let mut choices = vec![("全部已登记分区".into(), None)];
-        let tabs = self.tabs.borrow();
-        let Page::Search(s) = &tabs.active().pane else {
-            return (choices, 0);
-        };
-        if let Some(origin) = &s.originating {
-            if s.from_bookmark {
-                choices.push((
-                    format!("书签范围：{}", origin.volume.name),
-                    Some(origin.clone()),
-                ));
-            } else {
-                choices.push((
-                    "原浏览分区".into(),
-                    Some(Location {
-                        volume: origin.volume.clone(),
-                        parent: None,
-                    }),
-                ));
-                if origin.parent.is_some() {
-                    choices.push((
-                        format!("{}及子目录", origin.volume.name),
-                        Some(origin.clone()),
-                    ));
-                }
-            }
-        }
-        choices.extend(self.snapshot.borrow().assets.iter().map(|a| {
-            (
-                library::scope_label(a),
-                Some(Location {
-                    volume: Volume::from(a),
-                    parent: None,
-                }),
-            )
-        }));
-        let selected = choices
-            .iter()
-            .position(|(_, place)| {
-                place.as_ref().is_some_and(|p| {
-                    s.request.partitions.as_slice() == [p.volume.id.as_str()]
-                        && s.request.filesystem_id.as_ref() == Some(&p.volume.filesystem)
-                        && p.parent.as_ref()
-                            == s.request.options.scope.as_ref().map(|scope| &scope.entry)
-                })
-            })
-            .unwrap_or(0);
-        (choices, selected)
     }
     pub(super) fn refresh_current(&self) {
         let kind = {
@@ -600,13 +600,13 @@ impl Desktop {
         self.update_menu();
     }
     pub(super) fn show_search_scope(&self) {
-        send(self.scope, CB_SETDROPPEDWIDTH, 440, 0);
-        let (choices, current) = self.search_scopes();
-        combo_fill(
-            self.scope,
-            &choices.into_iter().map(|(s, _)| s).collect::<Vec<_>>(),
-            current,
-        );
+        let tabs = self.tabs.borrow();
+        let Page::Search(search) = &tabs.active().pane else {
+            return;
+        };
+        let (choices, current) = search_scopes(search, &self.snapshot.borrow());
+        let label = current.map_or("分区不可用", |i| choices[i].0.as_str());
+        set_text(self.scope, label);
     }
     pub(super) fn change_visibility(&self, cmd: usize) {
         let mut tabs = self.tabs.borrow_mut();
@@ -2113,6 +2113,49 @@ async fn directory_with_focus(
     Ok((meta, rows, match_row))
 }
 
+fn search_scopes(
+    search: &Search,
+    snapshot: &Snapshot,
+) -> (Vec<(String, Option<Location>)>, Option<usize>) {
+    let mut choices = vec![("全局搜索".into(), None)];
+    let mut selected = search.request.partitions.is_empty().then_some(0);
+    let labels = snapshot
+        .assets
+        .iter()
+        .map(library::scope_label)
+        .collect::<Vec<_>>();
+    for (asset, label) in snapshot.assets.iter().zip(&labels) {
+        let volume = Volume::from(asset);
+        let mut title = label.clone();
+        if labels.iter().filter(|other| *other == label).count() > 1 {
+            title.push_str(" · ");
+            title.extend(volume.filesystem.chars().take(8));
+        }
+        if search.request.options.scope.is_none()
+            && search.request.partitions.as_slice() == [volume.id.as_str()]
+            && search.request.filesystem_id.as_ref() == Some(&volume.filesystem)
+        {
+            selected = Some(choices.len());
+        }
+        choices.push((
+            title,
+            Some(Location {
+                volume,
+                parent: None,
+            }),
+        ));
+    }
+    if let Some(origin) = &search.originating
+        && origin.parent.is_some()
+    {
+        if search.request.options.scope.is_some() {
+            selected = Some(choices.len());
+        }
+        choices.push(("当前目录".into(), Some(origin.clone())));
+    }
+    (choices, selected)
+}
+
 fn search_summary(page: &SearchPage) -> String {
     let mut label = format!("{} 个结果", page.total);
     if page.groups > 0 {
@@ -2379,6 +2422,80 @@ pub(super) fn set_row_state(list: HWND, index: usize, select: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_scopes_distinguish_the_folder_from_its_drive() {
+        let disk: stashfinder_core::assets::Asset = serde_json::from_value(serde_json::json!({
+            "registration": {
+                "disk_id": "disk",
+                "partition_id": "part",
+                "filesystem_id": "fs",
+                "name": "D:\\",
+                "revision": 1,
+                "state": "ready",
+                "observation": {
+                    "candidate_id": "disk",
+                    "mounts": [],
+                    "identity": { "layout": { "kind": "unknown" } }
+                }
+            },
+            "connection": "online",
+            "mounts": ["D:\\"]
+        }))
+        .unwrap();
+        let mut offline = disk.clone();
+        offline.registration.name = "归档".into();
+        offline.registration.partition_id = "archive".into();
+        offline.registration.filesystem_id = "old".into();
+        offline.connection = "offline".into();
+        offline.mounts.clear();
+        let mut snapshot = Snapshot {
+            assets: vec![disk, offline],
+            ..Default::default()
+        };
+        let mut search = Search::new("ts".into(), &Preferences::default());
+        let mut origin = Location {
+            volume: Volume::from(&snapshot.assets[0]),
+            parent: None,
+        };
+        search.originating = Some(origin.clone());
+        search.select_scope(Some(&origin), &snapshot);
+        let (choices, selected) = search_scopes(&search, &snapshot);
+        assert_eq!(choices.len(), 3);
+        assert_eq!(choices[selected.unwrap()].0, "D 盘");
+
+        origin.parent = Some(vec![42]);
+        search.originating = Some(origin.clone());
+        search.select_scope(Some(&origin), &snapshot);
+        let (choices, selected) = search_scopes(&search, &snapshot);
+        assert_eq!(
+            choices.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            ["全局搜索", "D 盘", "归档 · 离线", "当前目录"]
+        );
+        assert_eq!(selected, Some(3));
+        search.select_scope(choices[1].1.as_ref(), &snapshot);
+        assert_eq!(search.request.partitions, ["part"]);
+        assert!(search.request.options.scope.is_none());
+        search.select_scope(choices[0].1.as_ref(), &snapshot);
+        assert!(search.request.partitions.is_empty());
+        assert!(search.request.filesystem_id.is_none());
+        search.select_scope(choices[3].1.as_ref(), &snapshot);
+        let scope = search.request.options.scope.as_ref().unwrap();
+        assert_eq!(scope.entry, [42]);
+        assert!(scope.recursive);
+        assert_eq!(search.request.filesystem_id.as_deref(), Some("fs"));
+        search.select_scope(choices[1].1.as_ref(), &snapshot);
+        snapshot.assets[0].registration.filesystem_id = "replacement".into();
+        assert_eq!(search_scopes(&search, &snapshot).1, None);
+        let mut other = snapshot.assets[1].clone();
+        other.registration.partition_id = "another".into();
+        other.registration.filesystem_id = "other".into();
+        snapshot.assets.push(other);
+        let (choices, _) = search_scopes(&search, &snapshot);
+        assert_ne!(choices[2].0, choices[3].0);
+        search.select_scope(choices[3].1.as_ref(), &snapshot);
+        assert_eq!(search.request.filesystem_id.as_deref(), Some("other"));
+    }
 
     #[test]
     fn file_sizes_distinguish_missing_metadata_from_zero() {

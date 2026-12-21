@@ -165,6 +165,24 @@ fn native_workspace_keeps_overview_and_opens_multiple_tabs_in_one_window() {
         assert!(rect(query).top >= rect(crumbs).top && rect(query).bottom <= rect(crumbs).bottom);
 
         command(201); // New search tab.
+        let scope = GetDlgItem(Some(window), 222).expect("search scope");
+        let submit = GetDlgItem(Some(window), 219).unwrap();
+        assert!(IsWindowVisible(scope).as_bool());
+        assert!(rect(scope).right < rect(query).left);
+        assert!(rect(query).right < rect(submit).left);
+        assert_eq!(rect(scope).top, rect(submit).top);
+        assert_eq!(rect(scope).bottom, rect(submit).bottom);
+        let mut label = [0u16; 32];
+        let length = SendMessageW(
+            scope,
+            WM_GETTEXT,
+            Some(WPARAM(label.len())),
+            Some(LPARAM(label.as_mut_ptr() as isize)),
+        );
+        assert_eq!(
+            String::from_utf16_lossy(&label[..length.0 as usize]),
+            "全局搜索"
+        );
         command(201);
         assert_eq!(count(), 3);
 

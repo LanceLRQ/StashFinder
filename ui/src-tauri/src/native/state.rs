@@ -118,7 +118,7 @@ impl Browse {
 pub(super) struct Search {
     pub request: SearchRequest,
     pub originating: Option<Location>,
-    pub from_bookmark: bool,
+    pub origin_path: Option<String>,
     pub id: Option<u64>,
     pub rows: Rows<SearchHit>,
     pub total: usize,
@@ -172,7 +172,7 @@ impl Search {
                 }),
             },
             originating: None,
-            from_bookmark: false,
+            origin_path: None,
             id: None,
             rows: Rows::new(),
             total: 0,

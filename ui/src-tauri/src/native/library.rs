@@ -99,17 +99,17 @@ pub(super) fn disk_label(model: Option<&str>, size: Option<u64>, id: &str) -> St
     format!("{model} · {capacity} · {short}")
 }
 pub(super) fn scope_label(asset: &Asset) -> String {
-    let registration = &asset.registration;
-    let name = &registration.name;
-    let id = registration
-        .filesystem_id
-        .chars()
-        .take(8)
-        .collect::<String>();
-    if registration.state == "historical" {
-        format!("{name} · 历史 · {} · {id}", date(registration.last_seen))
+    let name = &asset.registration.name;
+    let label = match name.trim_end_matches('\\').strip_suffix(':') {
+        Some(letter) if letter.len() == 1 && letter.as_bytes()[0].is_ascii_alphabetic() => {
+            format!("{letter} 盘")
+        }
+        _ => name.clone(),
+    };
+    if asset.connection == "online" && asset.registration.state == "ready" {
+        label
     } else {
-        format!("{name} · {} · {id}", connection(asset))
+        format!("{label} · {}", connection(asset))
     }
 }
 pub(super) fn date(time: Option<u64>) -> String {
