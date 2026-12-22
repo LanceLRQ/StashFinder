@@ -240,7 +240,15 @@ impl Handle {
         Ok(info)
     }
     fn ioctl(&self, code: u32, input: &[u8]) -> windows::core::Result<Vec<u8>> {
-        let mut bytes = vec![0u8; 256 * 1024];
+        self.ioctl_sized(code, input, 256 * 1024)
+    }
+    fn ioctl_sized(
+        &self,
+        code: u32,
+        input: &[u8],
+        capacity: u32,
+    ) -> windows::core::Result<Vec<u8>> {
+        let mut bytes = vec![0u8; capacity as usize];
         let mut length = 0;
         // SAFETY: Buffers remain alive for synchronous IO; lengths match allocations.
         unsafe {
@@ -713,7 +721,9 @@ impl VolumeReader {
                     input.extend_from_slice(&slot.to_le_bytes());
                     input.extend_from_slice(&0i64.to_le_bytes());
                     input.extend_from_slice(&i64::MAX.to_le_bytes());
-                    let present = match self.handle.ioctl(FSCTL_ENUM_USN_DATA, &input) {
+                    // A single-slot probe only needs the first record and the next
+                    // slot. Leave bulk enumeration and journal replay at full size.
+                    let present = match self.handle.ioctl_sized(FSCTL_ENUM_USN_DATA, &input, 4096) {
                         Ok(bytes) => {
                             let page = decode_usn(&bytes)?;
                             ensure!(page.next > slot, "MFT 身份核验未覆盖目标槽位");
