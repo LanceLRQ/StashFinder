@@ -159,7 +159,7 @@ pub struct QueryOptions {
     pub sort: SortField,
     pub descending: bool,
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Expr {
     All,
     Term(Term),
@@ -167,7 +167,7 @@ enum Expr {
     And(Vec<Expr>),
     Or(Vec<Expr>),
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Term {
     TypeExtensions(HashSet<String>, HashSet<String>, bool),
     Filter(Box<Query>),
@@ -184,12 +184,21 @@ struct Text {
     regex: Option<Regex>,
     case: bool,
 }
-#[derive(Clone, Copy, Debug, Default)]
+impl PartialEq for Text {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+            && self.target == other.target
+            && self.mode == other.mode
+            && self.case == other.case
+            && self.regex.as_ref().map(Regex::as_str) == other.regex.as_ref().map(Regex::as_str)
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Bounds {
     min: Option<u64>,
     max: Option<u64>,
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Query {
     expression: Expr,
     uses_video: bool,

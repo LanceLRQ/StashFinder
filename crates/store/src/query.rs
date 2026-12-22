@@ -8,8 +8,8 @@ pub fn synthetic_sources(count: usize) -> Vec<Source> {
         })
         .collect()
 }
-#[cfg(feature = "query-bench")]
-fn synthetic_range(start: usize, count: usize) -> Source {
+#[cfg(any(test, feature = "query-bench"))]
+pub(super) fn synthetic_range(start: usize, count: usize) -> Source {
     use super::{CachedEntry, CachedRow};
     let entries = (start..start + count)
         .map(|i| {
@@ -67,7 +67,7 @@ use stashfinder_core::{index::SearchHit, search::*};
 use std::{
     cmp::Ordering as Cmp,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -96,6 +96,44 @@ pub struct ResultSet {
     pub groups: usize,
     pub missing: usize,
 }
+
+// The active tab already owns the previous snapshot. Never keep it alive after
+// cancellation, or retain a chain of older results during continuous updates.
+#[derive(Default)]
+pub struct LiveSearch {
+    previous: Option<(Query, QueryOptions, Weak<ResultSet>)>,
+}
+
+impl LiveSearch {
+    pub fn run(
+        &mut self,
+        sources: Vec<Source>,
+        query: Query,
+        options: QueryOptions,
+        cancel: &AtomicBool,
+    ) -> Result<Arc<ResultSet>> {
+        // Duplicate grouping drops singleton matches. A new file can bring them back.
+        // Compare compiled predicates too, since relative date bounds can change.
+        if !query.duplicate().is_empty() {
+            return ResultSet::run(sources, &query, &options, cancel).map(Arc::new);
+        }
+        let previous = self
+            .previous
+            .as_ref()
+            .filter(|(q, o, _)| *q == query && *o == options)
+            .and_then(|(_, _, result)| result.upgrade());
+        let result = Arc::new(ResultSet::scan(
+            sources,
+            &query,
+            &options,
+            cancel,
+            previous.as_deref(),
+        )?);
+        self.previous = Some((query, options, Arc::downgrade(&result)));
+        Ok(result)
+    }
+}
+
 impl ResultSet {
     pub fn len(&self) -> usize {
         self.rows.len()
@@ -109,8 +147,36 @@ impl ResultSet {
         options: &QueryOptions,
         cancel: &AtomicBool,
     ) -> Result<Self> {
+        Self::scan(sources, query, options, cancel, None)
+    }
+    fn scan(
+        sources: Vec<Source>,
+        query: &Query,
+        options: &QueryOptions,
+        cancel: &AtomicBool,
+        previous: Option<&Self>,
+    ) -> Result<Self> {
         ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
-        let count = sources.iter().map(|s| s.index.entries.len()).sum::<usize>();
+        let mut count = 0;
+        let mut reuse = Vec::with_capacity(sources.len());
+        for (s, source) in sources.iter().enumerate() {
+            // An unchanged entry can still match differently after an ancestor
+            // rename, a mount change or a new media analysis.
+            let pages = previous
+                .and_then(|old| old.sources.get(s))
+                .filter(|old| {
+                    old.id == source.id
+                        && old.filesystem == source.filesystem
+                        && old.index.generation == source.index.generation
+                        && old.mounts == source.mounts
+                        && Arc::ptr_eq(&old.index.directories, &source.index.directories)
+                        && old.video_results == source.video_results
+                })
+                .map(|old| source.index.entries.shared_pages(&old.index.entries))
+                .unwrap_or_default();
+            count += source.index.entries.len() - pages.reused;
+            reuse.push(pages);
+        }
         let workers = thread::available_parallelism()
             .map_or(1, |n| n.get().min(4))
             .min(count.div_ceil(65_536).max(1));
@@ -138,7 +204,7 @@ impl ResultSet {
                     })
                     .transpose()?;
                 let entries = &source.index.entries;
-                for (i, entry) in entries.scan(worker, workers) {
+                for (i, entry) in entries.scan(worker, workers, &reuse[s]) {
                     ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
                     let directory = &source.index.directories[entry.parent];
                     if let Some(scope) = scope {
@@ -185,7 +251,7 @@ impl ResultSet {
             }
             Ok((rows, missing))
         };
-        let (rows, missing) = thread::scope(|scope| -> Result<_> {
+        let (mut rows, missing) = thread::scope(|scope| -> Result<_> {
             let handles = (1..workers)
                 .map(|worker| scope.spawn(move || scan(worker)))
                 .collect::<Vec<_>>();
@@ -197,6 +263,20 @@ impl ResultSet {
             }
             Ok((rows, missing))
         })?;
+        if let Some(previous) = previous {
+            for row in &previous.rows {
+                ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
+                if let Some(position) = reuse
+                    .get(row.source as usize)
+                    .and_then(|pages| pages.position(row.entry as usize))
+                {
+                    rows.push(Row {
+                        entry: position.try_into()?,
+                        ..*row
+                    });
+                }
+            }
+        }
         let mut result = Self {
             sources,
             rows,

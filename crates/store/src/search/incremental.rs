@@ -16,6 +16,26 @@ const PAGE: usize = 256;
 pub(super) const MAX_CHANGES: usize = 4096;
 pub(super) struct EntryPages(Vec<Arc<Vec<CachedEntry>>>);
 
+#[derive(Default)]
+pub(super) struct PageReuse {
+    skip: Vec<bool>,
+    new_positions: Vec<Option<usize>>,
+    pub(super) reused: usize,
+}
+
+impl PageReuse {
+    pub(super) fn position(&self, old: usize) -> Option<usize> {
+        self.new_positions
+            .get(old / PAGE)?
+            .map(|page| page * PAGE + old % PAGE)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCANNED_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Index<usize> for EntryPages {
     type Output = CachedEntry;
     fn index(&self, position: usize) -> &CachedEntry {
@@ -48,18 +68,46 @@ impl EntryPages {
         self.0.iter().flat_map(|page| page.iter())
     }
 
-    pub(super) fn scan(
-        &self,
+    pub(super) fn shared_pages(&self, previous: &Self) -> PageReuse {
+        // A split or deletion shifts later pages without changing their contents.
+        // Both snapshots own their pages throughout this comparison.
+        let positions = previous
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, page)| (Arc::as_ptr(page), i))
+            .collect::<HashMap<_, _>>();
+        let mut reuse = PageReuse {
+            skip: vec![false; self.0.len()],
+            new_positions: vec![None; previous.0.len()],
+            reused: 0,
+        };
+        for (i, page) in self.0.iter().enumerate() {
+            if let Some(&old) = positions.get(&Arc::as_ptr(page)) {
+                reuse.new_positions[old] = Some(i);
+                reuse.skip[i] = true;
+                reuse.reused += page.len();
+            }
+        }
+        reuse
+    }
+
+    pub(super) fn scan<'a>(
+        &'a self,
         worker: usize,
         workers: usize,
-    ) -> impl Iterator<Item = (usize, &CachedEntry)> {
+        reuse: &'a PageReuse,
+    ) -> impl Iterator<Item = (usize, &'a CachedEntry)> {
         let chunk = self.0.len().div_ceil(workers);
         self.0
             .iter()
             .enumerate()
             .skip(worker * chunk)
             .take(chunk)
+            .filter(move |(page, _)| !reuse.skip.get(*page).copied().unwrap_or(false))
             .flat_map(|(page, rows)| {
+                #[cfg(test)]
+                SCANNED_PAGES.set(SCANNED_PAGES.get() + 1);
                 rows.iter()
                     .enumerate()
                     .map(move |(slot, entry)| (page * PAGE + slot, entry))
@@ -364,8 +412,9 @@ fn a_split_page_keeps_order_positions_and_untouched_pages() {
     assert!(Arc::ptr_eq(&old.0[1], &updated.0[2]));
     let mut expected = ids.filter(|&id| id != 1024).collect::<Vec<_>>();
     expected.insert(1, 1);
+    let reuse = PageReuse::default();
     let actual = (0..3)
-        .flat_map(|worker| updated.scan(worker, 3))
+        .flat_map(|worker| updated.scan(worker, 3, &reuse))
         .map(|(i, row)| {
             assert!(std::ptr::eq(&updated[i], row));
             u16::from_be_bytes(row.row.entry.as_ref().try_into().unwrap())
@@ -418,5 +467,103 @@ fn unchanged_hard_links_share_storage_across_metadata_updates() -> Result<()> {
     let new = old.refresh_files(&db)?.unwrap();
     assert!(new.links.contains([2].as_slice()));
     assert!(Arc::ptr_eq(&old.links, &new.links));
+    Ok(())
+}
+
+#[test]
+fn live_search_scans_only_changed_pages_and_remaps_shifted_hits() -> Result<()> {
+    use super::query::{LiveSearch, ResultSet, Source, synthetic_range};
+    use stashfinder_core::search::Query;
+    use std::sync::atomic::AtomicBool;
+    let cancel = AtomicBool::new(false);
+    let mut first = synthetic_range(0, 3 * PAGE);
+    let index = Arc::get_mut(&mut first.index).unwrap();
+    for (i, row) in index
+        .entries
+        .0
+        .iter_mut()
+        .flat_map(Arc::make_mut)
+        .enumerate()
+    {
+        row.row.entry = (2 * i).to_be_bytes().into();
+    }
+    let mut next = synthetic_range(0, 0);
+    let updated = Arc::get_mut(&mut next.index).unwrap();
+    updated.directories = index.directories.clone();
+    updated.revision = 1;
+    let mut added = index.entries[2].clone();
+    added.row.entry = 1usize.to_be_bytes().into();
+    added.row.name = "new.jpg".into();
+    updated.entries = index.entries.replace(BTreeMap::from([
+        (added.row.entry.to_vec(), Some(added)),
+        (index.entries[2 * PAGE].row.entry.to_vec(), None),
+    ]));
+    let mut live = LiveSearch::default();
+    let mut run = |source: Source, text: &str| -> Result<Arc<ResultSet>> {
+        let query = Query::parse(text, false)?;
+        live.run(vec![source], query, Default::default(), &cancel)
+    };
+    let old = run(first, "ext:mkv")?;
+    SCANNED_PAGES.set(0);
+    let fresh = run(next.clone(), "ext:mkv")?;
+    assert_eq!(fresh.len(), old.len() - 1);
+    assert_eq!(
+        SCANNED_PAGES.get(),
+        3,
+        "the middle page moved but did not change"
+    );
+    let expected = ResultSet::run(
+        vec![next.clone()],
+        &Query::parse("ext:mkv", false)?,
+        &Default::default(),
+        &cancel,
+    )?;
+    for i in 0..expected.len() {
+        assert_eq!(fresh.reference(i)?, expected.reference(i)?);
+    }
+    SCANNED_PAGES.set(0);
+    let repeated = run(next.clone(), "ext:mkv")?;
+    assert_eq!(repeated.len(), fresh.len());
+    assert_eq!(SCANNED_PAGES.get(), 0);
+    assert_eq!(run(next, "ext:jpg")?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn live_search_rechecks_paths_and_media_when_only_their_context_changed() -> Result<()> {
+    use super::query::{LiveSearch, Source, synthetic_range};
+    use stashfinder_core::search::{Query, QueryOptions};
+    let mut live = LiveSearch::default();
+    let mut run = |source: &Source, text: &str, options: QueryOptions| {
+        let query = Query::compile(text, false, &options)?;
+        live.run(vec![source.clone()], query, options, &false.into())
+    };
+    let mut disk = synthetic_range(0, 1);
+    disk.mounts.push("C:\\".into());
+    let before = run(&disk, r"path:C:\项目", QueryOptions::default())?;
+    disk.mounts = vec!["D:\\".into()];
+    let after = run(&disk, r"path:C:\项目", QueryOptions::default())?;
+    assert_eq!((before.len(), after.len()), (1, 0));
+
+    let before = run(&disk, "path:项目", QueryOptions::default())?;
+    let mut renamed = synthetic_range(0, 0);
+    let index = Arc::get_mut(&mut renamed.index).unwrap();
+    index.entries = disk.index.entries.replace(BTreeMap::new());
+    index.directories = Arc::new(super::Directories::from_slots(vec![Some(
+        super::Directory::new(vec![0], "移动后".into()),
+    )]));
+    renamed.mounts.clone_from(&disk.mounts);
+    let after = run(&renamed, "path:项目", QueryOptions::default())?;
+    assert_eq!((before.len(), after.len()), (1, 0));
+
+    let video = QueryOptions {
+        video_extensions: vec!["mkv".into()],
+        ..Default::default()
+    };
+    let before = run(&disk, "", video.clone())?;
+    disk.video_results
+        .insert(0u64.to_le_bytes().to_vec(), Some(false));
+    let after = run(&disk, "", video)?;
+    assert_eq!((before.len(), after.len()), (1, 0));
     Ok(())
 }

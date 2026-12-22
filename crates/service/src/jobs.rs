@@ -9,7 +9,7 @@ use stashfinder_store::{
     catalog::Catalog,
     search::{
         SearchIndex,
-        query::{ResultSet, Source},
+        query::{LiveSearch, ResultSet, Source},
     },
 };
 use stashfinder_windows::{ipc::allocate_operation_id, portable::Process};
@@ -67,6 +67,7 @@ impl Indexes {
         let work_mailbox = mailbox.clone();
         // A duplicate search must not block ordinary lookups in other windows.
         let work = move |ordinary: bool| {
+            let mut live = LiveSearch::default();
             loop {
                 let job = {
                     let (lock, wake) = &*work_mailbox;
@@ -86,7 +87,7 @@ impl Indexes {
                     }
                 };
                 let mut unavailable = Vec::new();
-                let result = (|| -> Result<ResultSet> {
+                let result = (|| -> Result<Arc<ResultSet>> {
                     let catalog = Catalog::read(&root)?;
                     let mut sources = Vec::new();
                     for asset in job.assets {
@@ -175,13 +176,13 @@ impl Indexes {
                             }
                         }
                     }
-                    ResultSet::run(sources, &job.query, &job.options, &job.cancel)
+                    live.run(sources, job.query, job.options, &job.cancel)
                 })();
                 let mut state = work_mailbox.0.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(current) = state.searches.get_mut(&job.id) {
                     current.done = true;
                     match result {
-                        Ok(result) => current.result = Some(Arc::new(result)),
+                        Ok(result) => current.result = Some(result),
                         Err(error) => current.error = Some(format!("{error:#}")),
                     }
                     current.unavailable = unavailable;
