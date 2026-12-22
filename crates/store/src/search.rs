@@ -30,7 +30,7 @@ pub struct SearchIndex {
     startup_cache_loaded: bool,
     directories: Arc<Directories>,
     entries: EntryPages,
-    links: HashSet<Vec<u8>>,
+    links: Arc<HashSet<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for SearchIndex {
@@ -394,7 +394,7 @@ impl SearchIndex {
                 ids: Arc::new(ids),
                 free: Vec::new(),
             }),
-            links,
+            links: Arc::new(links),
             generation,
             partial,
             indexed_at,

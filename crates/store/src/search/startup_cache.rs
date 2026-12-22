@@ -119,7 +119,7 @@ impl SearchIndex {
             needs_validation: version.needs_validation,
             startup_cache_loaded: true,
             directories: std::sync::Arc::new(Directories::from_slots(contents.directories)),
-            links,
+            links: std::sync::Arc::new(links),
             entries: super::EntryPages::new(contents.entries),
         }))
     }

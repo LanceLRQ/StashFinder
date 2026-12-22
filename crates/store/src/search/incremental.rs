@@ -241,9 +241,8 @@ impl SearchIndex {
              WHERE p.generation=?1 AND p.object=?2",
         )?;
         for id in &changes.objects {
-            links.remove(id);
             let mut rows = paths.query(params![self.generation, id])?;
-            let mut seen = false;
+            let mut link_count = 0;
             while let Some(row) = rows.next()? {
                 let key: Vec<u8> = row.get(0)?;
                 let parent = row.get_ref(1)?.as_blob_or_null()?;
@@ -279,10 +278,7 @@ impl SearchIndex {
                 let Some(parent) = parent else {
                     return Ok(None);
                 };
-                if seen {
-                    links.insert(id.clone());
-                }
-                seen = true;
+                link_count += 1;
                 let name = decode_name(name)?;
                 let row = CachedRow {
                     entry: key.as_slice().into(),
@@ -297,6 +293,15 @@ impl SearchIndex {
                     content_version: row.get(8)?,
                 };
                 updated.push((parent.to_vec(), row));
+            }
+            // Metadata changes alone leave the shared hard-link set intact.
+            let multiple = link_count > 1;
+            if multiple != links.contains(id) {
+                if multiple {
+                    Arc::make_mut(&mut links).insert(id.clone());
+                } else {
+                    Arc::make_mut(&mut links).remove(id);
+                }
             }
         }
         for key in deleted {
@@ -367,4 +372,51 @@ fn a_split_page_keeps_order_positions_and_untouched_pages() {
         })
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn unchanged_hard_links_share_storage_across_metadata_updates() -> Result<()> {
+    use crate::volume::{Changes, Cursor};
+    let dir = tempfile::tempdir()?;
+    let mut db = Volume::create(&dir.path().join("volume.sqlite"), "{}")?;
+    let generation = db.begin_generation()?;
+    db.db.execute_batch(
+        "UPDATE generations SET journal=x'01', next_usn=0;
+         INSERT INTO objects(generation,id,source,kind) VALUES
+            (1,x'01','ntfs','folder'),(1,x'02','ntfs','file');
+         INSERT INTO paths VALUES (1,x'01',x'01',NULL,x'5c00'),
+            (1,x'02',x'02',x'01',x'4100'),(1,x'03',x'02',x'01',x'4200');",
+    )?;
+    db.complete(generation)?;
+    db.publish(generation)?;
+    let old = SearchIndex::load(&db)?.unwrap();
+    db.track_file_changes();
+    db.apply_incremental(
+        generation,
+        Changes {
+            objects: &[Object {
+                identity: None,
+                id: vec![2],
+                source: "ntfs".into(),
+                kind: "file".into(),
+                size: Some(3),
+                created: None,
+                modified: None,
+                attributes: 0,
+            }],
+            entries: &[],
+            removed: &[],
+            pending: &[],
+            replace_links: false,
+            cursor: Some(&Cursor {
+                journal: vec![1],
+                next: 1,
+            }),
+        },
+    )?;
+    db.finish_incremental(generation)?;
+    let new = old.refresh_files(&db)?.unwrap();
+    assert!(new.links.contains([2].as_slice()));
+    assert!(Arc::ptr_eq(&old.links, &new.links));
+    Ok(())
 }

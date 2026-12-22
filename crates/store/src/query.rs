@@ -58,7 +58,7 @@ fn synthetic_range(start: usize, count: usize) -> Source {
                 super::Directory::new(vec![0], "项目\\aaa\\level-1\\level-2\\深目录".into()),
             )])),
             entries: super::EntryPages::new(entries),
-            links: std::collections::HashSet::new(),
+            links: Default::default(),
         }),
     }
 }
