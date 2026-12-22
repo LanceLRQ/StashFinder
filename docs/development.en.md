@@ -67,9 +67,9 @@ On an interactive Windows desktop, run `cargo test -p stashfinder-native-search 
 
 To verify native index tasks, keep the main desktop closed and start indexing a dedicated test partition. Open **浏览 → 索引任务** (Browse → Index tasks) or run `StashFinder.exe --tasks`. Observe the execution phase, cancel the selected task and verify its cancelled state and the partition's paused state. Retry and check that a new execution appears and the test files become searchable on completion. With two windows open, refreshes and reordered rows should preserve the selected task ID. Disconnecting the backend should show a read error and disable actions until it reconnects.
 
-## Windows installer
+## Optional Windows installer
 
-Run `pnpm package` from the repository root to build the portable ZIP and the NSIS installer in sequence. To build either artifact individually, run `pnpm package:portable` or `pnpm package:installer`. The portable ZIP goes to `.local/packages/` and the NSIS installer to `target/release/bundle/nsis/`.
+This beta builds and distributes the [portable package](#portable-builds) only. The installer script remains available for separate testing. Run `pnpm package:installer` explicitly to generate an NSIS installer in `target/release/bundle/nsis/`.
 
 Keep the default `Program Files\StashFinder` directory. A fresh install defaults to desktop management. When opening the app, choose **Start indexing backend** or **Start later**. Approve UAC if Windows prompts you when starting the backend. The process stops when the last client exits. Select the Windows service option to register and start the automatic `StashFinder` service, which keeps running after the GUI closes. Opening the app or reconnecting from About and diagnostics starts a stopped service. Both modes keep the GUI unelevated and share the protected `%ProgramData%\StashFinder` index and configured account.
 

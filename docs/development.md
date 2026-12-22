@@ -67,9 +67,9 @@ pnpm dev:native
 
 验收原生索引任务时，保持管理主界面关闭，在专用测试分区建立索引，再从「浏览 → 索引任务」或 `StashFinder.exe --tasks` 打开列表。观察执行阶段，选中任务后取消，核对任务状态和分区暂停状态。重试后应出现新的执行记录，完成后可搜索测试文件。两个窗口同时打开时，刷新或列表重新排序应保留选中的任务 ID。后台断开时应提示读取失败并禁用操作，连接恢复后可继续使用。
 
-## 正式 Windows 安装包
+## 可选的 Windows 安装包
 
-从仓库根目录运行 `pnpm package`，依次生成便携 ZIP 和 NSIS 安装包。也可单独运行 `pnpm package:portable` 或 `pnpm package:installer`。便携包位于 `.local/packages/`，NSIS 安装包位于 `target/release/bundle/nsis/`。
+本轮 Beta 仅构建和分发[便携版](#便携构建)。安装版脚本保留供单独验证，手动运行 `pnpm package:installer` 才会生成 `target/release/bundle/nsis/` 下的 NSIS 包。
 
 安装时保留默认的 `Program Files\StashFinder` 位置。首次安装默认由桌面管理后台。打开应用时可选择“启动索引后台”或“稍后启动”。启动时按 Windows 提示确认 UAC，退出最后一个使用后台的窗口程序后，后台停止。勾选安装 Windows 服务后，安装器会注册并启动自动运行的 `StashFinder` 服务，关闭界面后服务继续运行。服务停止时，打开界面或在“关于与诊断”重新连接会尝试启动。两种模式下界面都以普通权限运行，共用受保护的 `%ProgramData%\StashFinder` 和原安装账户。
 

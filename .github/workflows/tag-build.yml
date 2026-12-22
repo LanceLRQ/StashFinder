@@ -1,4 +1,4 @@
-name: Build Windows packages
+name: Build Windows portable package
 
 on:
   push:
@@ -37,9 +37,4 @@ jobs:
             .local/packages/*/*.zip
             .local/packages/*/*.zip.sha256
           include-hidden-files: true
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: StashFinder-${{ github.ref_name }}-installer
-          path: target/release/bundle/nsis/*_x64-setup.exe
           if-no-files-found: error
