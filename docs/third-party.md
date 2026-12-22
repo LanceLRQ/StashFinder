@@ -4,7 +4,9 @@
 
 M0/M1 代码独立实现，未复制 FindX 或 goz 源码。两者是设计调研参考，不作为运行依赖。后续若引入源码，需逐文件保留原版权与许可声明。
 
-直接依赖版本由 manifests 和锁文件确定。下表记录来源和许可，不替代发布包中完整的传递依赖许可清单。
+下表列出主要依赖和开发工具。便携包内的 `THIRD-PARTY-NOTICES.txt` 按版本列出 Windows x64 桌面程序的 Rust 运行与构建依赖、前端生产依赖及其传递依赖，附源码链接和对应许可文本。PCRE2 和 Rust 标准库的许可分别见包内 `PCRE2.txt` 和 `COPYRIGHT-library.html`。
+
+打包时使用本地依赖中的许可文件。`alloc-stdlib` 沿用同一仓库的 `alloc-no-stdlib` 许可，`selectors` 使用与 `cssparser` 相同的 MPL 2.0 文本。三个 WebView2 绑定包使用 [webview2-rs 仓库许可](https://github.com/wravery/webview2-rs/blob/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE)。x64 加载器的许可和声明取自 [Microsoft.Web.WebView2 1.0.3800.47](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47)，打包脚本会核对静态库摘要。
 
 | 依赖 | 来源 | 许可 |
 |---|---|---|

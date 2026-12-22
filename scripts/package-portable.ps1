@@ -43,6 +43,7 @@ try {
         'README.md' = (Join-Path $projectRoot 'docs\portable.md')
         'README.en.md' = (Join-Path $projectRoot 'docs\portable.en.md')
         'LICENSE' = (Join-Path $projectRoot 'LICENSE')
+        'PCRE2.txt' = (Join-Path $projectRoot 'docs\licenses\PCRE2.txt')
         'third-party.md' = (Join-Path $projectRoot 'docs\third-party.md')
         'third-party.en.md' = (Join-Path $projectRoot 'docs\third-party.en.md')
     }
@@ -50,6 +51,8 @@ try {
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw ('Missing package input: ' + $source) }
     }
     New-Item -ItemType Directory -Path $folder | Out-Null
+    & node scripts/portable-notices.mjs $folder
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot assemble third-party notices.' }
     foreach ($entry in $sources.GetEnumerator()) { Copy-Item -LiteralPath $entry.Value -Destination (Join-Path $folder $entry.Key) }
     foreach ($readme in @(@('README.md','(portable.en.md)','(README.en.md)'), @('README.en.md','(portable.md)','(README.md)'))) {
         $path = Join-Path $folder $readme[0]

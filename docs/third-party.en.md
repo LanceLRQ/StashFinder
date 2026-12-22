@@ -4,7 +4,9 @@
 
 M0/M1 is independently implemented. No FindX or goz source code has been copied. They are design research references, not runtime dependencies. Any future source reuse must retain original copyright and license notices per file.
 
-Manifests and lockfiles determine exact direct dependency versions. This table records sources and licenses; it does not replace the full transitive license inventory required for release packages.
+The table lists primary dependencies and development tools. The portable package includes `THIRD-PARTY-NOTICES.txt` with versions, source links and license texts for the Windows x64 desktop's Rust runtime and build dependencies, frontend production dependencies and their transitive dependencies. See `PCRE2.txt` for PCRE2 and `COPYRIGHT-library.html` for the Rust standard library.
+
+Packaging reads licenses from locally installed packages. `alloc-stdlib` shares the repository license with `alloc-no-stdlib`. `selectors` uses the same MPL 2.0 text as `cssparser`. The three WebView2 bindings use the [webview2-rs repository license](https://github.com/wravery/webview2-rs/blob/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE). The x64 loader license and notices come from [Microsoft.Web.WebView2 1.0.3800.47](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47). Packaging checks the static library hash.
 
 | Dependency | Source | License |
 |---|---|---|
