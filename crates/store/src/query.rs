@@ -167,6 +167,7 @@ impl ResultSet {
                 .filter(|old| {
                     old.id == source.id
                         && old.filesystem == source.filesystem
+                        && (options.sort != SortField::Partition || old.name == source.name)
                         && old.index.generation == source.index.generation
                         && old.mounts == source.mounts
                         && Arc::ptr_eq(&old.index.directories, &source.index.directories)
@@ -263,7 +264,10 @@ impl ResultSet {
             }
             Ok((rows, missing))
         })?;
+        let fresh = rows.len();
         if let Some(previous) = previous {
+            let shared = reuse.iter().map(|pages| pages.reused).sum();
+            rows.reserve(previous.rows.len().min(shared));
             for row in &previous.rows {
                 ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
                 if let Some(position) = reuse
@@ -277,6 +281,7 @@ impl ResultSet {
                 }
             }
         }
+        let retained = rows.len() - fresh;
         let mut result = Self {
             sources,
             rows,
@@ -331,8 +336,9 @@ impl ResultSet {
                     .map(|source| source.name.to_lowercase())
                     .collect::<Vec<_>>()
             });
-        sort(
+        sort_updates(
             &mut result.rows,
+            retained,
             |a, b| {
                 let sa = &sources[a.source as usize];
                 let sb = &sources[b.source as usize];
@@ -505,6 +511,100 @@ fn compare_dupe(s: &[Source], a: Row, b: Row, fields: &[DuplicateField], case: b
     }
     cmp
 }
+fn sort_updates(
+    rows: &mut [Row],
+    retained: usize,
+    compare: impl Fn(Row, Row) -> Cmp + Sync,
+    cancel: &AtomicBool,
+    workers: usize,
+) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
+    let fresh = rows.len() - retained;
+    if fresh == 0 {
+        return Ok(());
+    }
+    // For dense updates the existing parallel sort is cheaper than probing
+    // the retained run once per new row.
+    if fresh.saturating_mul(rows.len().ilog2() as usize + 1) >= retained {
+        return sort(rows, compare, cancel, workers);
+    }
+    // The retained suffix is still sorted. Copy only the new prefix aside,
+    // then move each retained span left into the space before its insertion.
+    let mut updates = rows[..fresh].to_vec();
+    sort(&mut updates, &compare, cancel, workers)?;
+    let mut source = fresh;
+    let mut dest = 0;
+    for row in updates {
+        ensure!(!cancel.load(Ordering::Relaxed), "搜索已取消");
+        let span = rows[source..].partition_point(|old| compare(*old, row) == Cmp::Less);
+        rows.copy_within(source..source + span, dest);
+        source += span;
+        dest += span;
+        rows[dest] = row;
+        dest += 1;
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_refresh_keeps_the_sorted_run_without_comparing_every_hit() -> Result<()> {
+    use std::sync::atomic::AtomicUsize;
+    let calls = AtomicUsize::new(0);
+    let compare = |a: Row, b: Row| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        a.entry.cmp(&b.entry)
+    };
+    let mut rows = [65536, 0, 32768]
+        .into_iter()
+        .chain((1..65536).filter(|&i| i != 32768))
+        .map(|entry| Row {
+            entry,
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let total = rows.len();
+    let cancel = AtomicBool::new(false);
+    sort_updates(&mut rows, total - 3, compare, &cancel, 1)?;
+    assert!(
+        rows.iter()
+            .enumerate()
+            .all(|(i, row)| i == row.entry as usize)
+    );
+    let changes = calls.swap(0, Ordering::Relaxed);
+    assert!(changes < 100, "three inserts took {changes} comparisons");
+    sort_updates(&mut rows, total, compare, &cancel, 1)?;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+fn partition_rename_reorders_shared_pages() -> Result<()> {
+    let options = QueryOptions {
+        sort: SortField::Partition,
+        ..Default::default()
+    };
+    let mut a = synthetic_range(0, 1);
+    let mut b = synthetic_range(1, 128);
+    a.name = "a".into();
+    b.name = "b".into();
+    let mut live = LiveSearch::default();
+    let mut run = |a: Source| {
+        live.run(
+            vec![a, b.clone()],
+            Query::parse("", false)?,
+            options.clone(),
+            &false.into(),
+        )
+    };
+    let first = run(a.clone())?;
+    a.name = "c".into();
+    let second = run(a)?;
+    assert_eq!(first.page(0, 1)?[0].partition_name, "a");
+    assert_eq!(second.page(0, 1)?[0].partition_name, "b");
+    assert_eq!(second.page(128, 1)?[0].partition_name, "c");
+    Ok(())
+}
+
 // Small sorted runs and interruptible merges bound cancellation latency during sorting.
 fn sort(
     rows: &mut [Row],
