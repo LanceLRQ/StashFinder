@@ -319,3 +319,18 @@ cargo build -p stashfinder-store --bin baseline --release --locked
 在安装目录外，`StashFinder.exe` 默认使用旁边的 `data`，也兼容已有的 `portable.json` 标记。该目录保存索引、界面设置、图片缓存及 WebView2 用户数据路径。两个入口均以普通权限运行，首个使用者确认后单独提升后台。共享文件锁随窗口进程退出而释放，最后一个使用者正常退出时会等待后台释放索引。使用和依赖见[便携版说明](portable.md)。
 
 专项回归：`cargo test -p stashfinder-windows --test portable --locked`、`cargo test -p stashfinder-service --test portable --locked`、`cargo test -p stashfinder-desktop runtime --locked`、`cargo test -p stashfinder-desktop --test single_executable --locked`。服务集成测试仅在临时目录建立空登记，不注册或扫描资料盘；真实 UAC、托盘和目录搬迁另行实机验收。
+
+### 便携版可靠性与持续运行
+
+在新的 PowerShell 窗口中，从仓库根目录指定已核验并解压的便携程序。测试会复制程序到独立临时目录，只写入合成记录。第一次执行会弹出并关闭测试进程的维护结果对话框，覆盖备份、迁移、恢复、损坏备份和回退。默认压力测试执行 1,000 轮，最后两行单独启动 24 小时测试。
+
+```powershell
+$env:STASHFINDER_TEST_PORTABLE = (Resolve-Path '<解压目录>\StashFinder.exe').Path
+cargo test --locked -p stashfinder-desktop --test single_executable -- --include-ignored --nocapture --test-threads=1
+$env:STASHFINDER_SOAK_SECONDS = '86400'
+cargo test --locked -p stashfinder-desktop --test single_executable portable_stability -- --ignored --nocapture 2>&1 | Tee-Object -FilePath portable-soak.log
+```
+
+测试先强制结束自己的后台，再移走任务库，确认程序拒绝重建，恢复原文件后启动。日志中此时出现一次“目录库不完整”是预期结果。每轮核对 1 万条离线记录的结果总数、指定位置的文件名和待校验标志，然后释放搜索结果。定时模式每轮间隔约 2 秒，每 100 轮切换暂停状态，每分钟输出一条 JSON，记录累计 CPU 时间、内存、句柄、目录库和任务 WAL 大小及本地缓存目录大小。检查最终退出状态、样本时间间隔和资源趋势。休眠造成的采样缺口应单独注明。该负载不生成缩略图，也不验证在线磁盘增量性能。
+
+运行 `cargo test --locked -p stashfinder-store --lib incremental_commit` 可单独复测 SQLite 空间不足、事务提交前后进程退出，以及重开后游标、路径与待补齐任务的一致性。测试限制临时数据库页数，不填满物理磁盘。

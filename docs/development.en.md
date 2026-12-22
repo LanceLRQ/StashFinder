@@ -319,3 +319,18 @@ Keep the workspace version in `Cargo.toml`, local packages in `Cargo.lock`, `ui/
 Outside the installation directory, `StashFinder.exe` uses the adjacent `data` folder for indexes, preferences, image caches, and WebView2 user data. Existing `portable.json` markers remain supported. Both frontends run as an ordinary user. The first client asks for confirmation before elevating the backend separately. Shared file locks are released when a client exits, including after a crash. On a normal exit, the last client waits for the backend to release the index. See the [portable guide](portable.en.md) for usage and dependencies.
 
 Focused regression commands: `cargo test -p stashfinder-windows --test portable --locked`, `cargo test -p stashfinder-service --test portable --locked`, `cargo test -p stashfinder-desktop runtime --locked`, and `cargo test -p stashfinder-desktop --test single_executable --locked`. The service integration test creates empty registrations in a temporary directory without registering or scanning data disks. Actual UAC, tray behavior, and directory relocation need separate machine verification.
+
+### Portable reliability and soak testing
+
+In a fresh PowerShell session at the repository root, point the test at a verified, extracted portable executable. It copies the program into a private temporary directory and writes only synthetic records. The first run opens and dismisses the test process's maintenance dialogs while checking backup, migration, restore, damaged backups and rollback. The default stress test runs 1,000 rounds. The last two lines start a separate 24-hour run.
+
+```powershell
+$env:STASHFINDER_TEST_PORTABLE = (Resolve-Path '<extracted-folder>\StashFinder.exe').Path
+cargo test --locked -p stashfinder-desktop --test single_executable -- --include-ignored --nocapture --test-threads=1
+$env:STASHFINDER_SOAK_SECONDS = '86400'
+cargo test --locked -p stashfinder-desktop --test single_executable portable_stability -- --ignored --nocapture 2>&1 | Tee-Object -FilePath portable-soak.log
+```
+
+The test terminates its own backend, moves the task database aside, checks that the program refuses to recreate it, then restores the file and restarts. Expect one “目录库不完整” (incomplete library) message at this point. Each round checks the count of 10,000 offline results, the file name at a specific offset and the validation flag, then releases the search results. Timed runs pause for about two seconds between rounds, toggle the partition's pause state every 100 rounds and emit JSON each minute with cumulative CPU time, memory, handles, index size, task WAL size and local cache directory size. Review the exit status, sample intervals and resource trends. Record any gaps due to sleep separately. This workload does not generate thumbnails or measure incremental indexing on live disks.
+
+Run `cargo test --locked -p stashfinder-store --lib incremental_commit` to check SQLite storage exhaustion, process exits immediately before and after commit, and consistency of the cursor, paths and pending metadata after reopening. The test limits pages in a temporary database without filling the physical disk.

@@ -8,19 +8,29 @@ use std::{
 
 struct Backend(Child);
 
+mod stability;
+
+fn portable_executable() -> std::path::PathBuf {
+    std::env::var_os("STASHFINDER_TEST_PORTABLE")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_stashfinder-desktop").into())
+        .into()
+}
+
 #[tokio::test]
 #[ignore = "opens maintenance result dialogs on an interactive Windows desktop"]
 async fn portable_maintenance_switches_only_after_exit_and_keeps_the_previous_index()
 -> anyhow::Result<()> {
     use stashfinder_service::library::resolve;
+    use stashfinder_store::{catalog::Catalog, tasks::Tasks};
     use windows::{
         Win32::{Foundation::WPARAM, UI::WindowsAndMessaging::*},
         core::{PCWSTR, w},
     };
     let folder = tempfile::Builder::new().prefix("目录库 测试").tempdir()?;
     let app = folder.path().join("StashFinder.exe");
-    std::fs::copy(env!("CARGO_BIN_EXE_stashfinder-desktop"), &app)?;
+    std::fs::copy(portable_executable(), &app)?;
     let layout = Layout::discover(&app)?.unwrap();
+    let partition = stability::seed(&layout.index)?;
     std::fs::create_dir_all(&layout.runtime)?;
     let client = File::create_new(layout.runtime.join("clients.lock"))?;
     client.lock_shared()?;
@@ -75,6 +85,14 @@ async fn portable_maintenance_switches_only_after_exit_and_keeps_the_previous_in
         .map(|e| e.path())
         .find(|d| d.join("manifest.json").is_file())
         .unwrap();
+    ipc::request(
+        &layout.pipe,
+        stashfinder_core::Action::PartitionPause {
+            partition_id: partition.clone(),
+            paused: true,
+        },
+    )
+    .await?;
     let migration = launch("--library-migrate", &[parent])?;
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(resolve(&layout.index, false)?, layout.index);
@@ -83,9 +101,19 @@ async fn portable_maintenance_switches_only_after_exit_and_keeps_the_previous_in
     assert!(backend.0.wait()?.success());
     let first = resolve(&layout.index, false)?;
     assert_ne!(first, layout.index);
+    assert!(Tasks::open(&first)?.paused(&partition)?);
     assert!(finish(launch("--library-restore", &[&package, parent])?)?);
     let second = resolve(&layout.index, false)?;
     assert_ne!(first, second);
+    assert!(!Tasks::open(&second)?.paused(&partition)?);
+    for root in [&layout.index, &first, &second] {
+        let catalog = Catalog::read(root)?;
+        let volume = catalog.open_volume(&catalog.get(&partition)?)?;
+        assert_eq!(
+            volume.object_count(volume.active_generation()?.unwrap())?,
+            10_001
+        );
+    }
     std::fs::write(package.join("catalog.sqlite"), b"corrupt")?;
     assert!(!finish(launch("--library-restore", &[&package, parent])?)?);
     assert_eq!(resolve(&layout.index, false)?, second);
@@ -115,7 +143,7 @@ async fn copying_only_the_executable_starts_a_portable_index() {
 async fn exercise_portable_backend(keep_marker: bool) {
     let folder = tempfile::tempdir().unwrap();
     let app = folder.path().join("StashFinder.exe");
-    std::fs::copy(env!("CARGO_BIN_EXE_stashfinder-desktop"), &app).unwrap();
+    std::fs::copy(portable_executable(), &app).unwrap();
     std::fs::write(folder.path().join("portable.json"), br#"{"version":1}"#).unwrap();
     let layout = Layout::discover(&app).unwrap().unwrap();
     if !keep_marker {
