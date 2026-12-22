@@ -1464,9 +1464,7 @@ impl Desktop {
                     } else {
                         None
                     };
-                    let offset = top
-                        .min(meta.total.saturating_sub(page_size))
-                        .saturating_sub(12);
+                    let offset = refresh_page_start(top, page_size, meta.total);
                     let end = offset + page_size;
                     let rows = if offset == 0 || meta.total == 0 {
                         first
@@ -2346,6 +2344,11 @@ fn same_hit(old: &SearchHit, new: &SearchHit) -> bool {
         && old.hard_link == new.hard_link
 }
 
+fn refresh_page_start(top: usize, page_size: usize, total: usize) -> usize {
+    // Pad before clamping so the last page still reaches the final result.
+    top.saturating_sub(12).min(total.saturating_sub(page_size))
+}
+
 fn changed_rows<T>(
     visible: Range<usize>,
     old: &Rows<T>,
@@ -2690,6 +2693,14 @@ mod tests {
         page.entries[0].name = "A".into();
         page.entries[0].entry = vec![3];
         assert!(!branch.refresh_references(&mut nodes, &page, &page.entries));
+    }
+
+    #[test]
+    fn refreshing_the_last_page_still_loads_the_last_twelve_rows() {
+        assert_eq!(refresh_page_start(1_450_970, 120, 1_451_000), 1_450_880);
+        assert_eq!(refresh_page_start(200, 120, 185), 65);
+        assert_eq!(refresh_page_start(200, 120, 40), 0);
+        assert_eq!(refresh_page_start(200, 120, 500), 188);
     }
 
     #[test]
