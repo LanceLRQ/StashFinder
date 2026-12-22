@@ -2,7 +2,7 @@
 
 [简体中文](portable.md)
 
-For Windows 10/11 x64. This is a development portable build; the full clean-machine release matrix has not been completed.
+This beta targets Windows 10/11 x64. Clean-machine testing is still in progress. Before upgrading, back up the catalog from the Library menu and keep the old application folder.
 
 1. Extract the ZIP into a writable folder, such as `D:\Tools\StashFinder`. You can also copy just `StashFinder.exe` to an empty directory. On first use it creates an adjacent `data` folder.
 2. On first use, double-click `StashFinder.exe` as an ordinary user. Choose **Start indexing backend**, approve UAC if prompted, then register the partitions you want to manage from the overview. Only registered partitions are scanned. Data from development builds and installed versions is not imported automatically.
@@ -47,6 +47,6 @@ When the backend needs to start, Windows elevates a second process running the s
 
 The elevated backend enables the account's existing backup read privilege to enumerate protected directories. It does not grant new account rights, change source file ACLs or enable restore/write privileges. The backend reports an error if system policy has not granted this read privilege.
 
-`manifest.json` records the base source commit, whether the working tree was modified, file sizes, and SHA256 hashes. `built_from_source=false` means prebuilt binaries were packaged. The adjacent `.sha256` file checks the complete ZIP. This development package is unsigned. Dependency sources are documented inside; complete release licensing and system verification remain part of the release phase.
+This build is unsigned. Before extraction, run `Get-FileHash -Algorithm SHA256 <zip-path>` in PowerShell and compare the result with the first column in the matching `.zip.sha256` file. The included `manifest.json` records the version, protocol, base commit, working tree status and individual hashes. `built_from_source=false` indicates a prebuilt executable. Keep `LICENSE`, `THIRD-PARTY-NOTICES.txt`, `PCRE2.txt` and `COPYRIGHT-library.html` with the distribution.
 
-Run `pnpm package:portable` from the repository root to build from source. Output defaults to `.local/packages/<timestamp>/`. Each build uses a new directory. To package prebuilt binaries, run `pnpm package:portable -SkipBuild -BinaryDirectory <directory>` with a directory containing the release build of `stashfinder-desktop.exe`. The script packages it as `StashFinder.exe`. Verify with `scripts/verify-portable-package.ps1 -Archive <zip-path>`.
+Run `pnpm install --frozen-lockfile` and `pnpm package` from the repository root to build from source. Each build creates a new directory under `.local/packages/`. For `pnpm package:portable -SkipBuild -BinaryDirectory <directory>`, supply `stashfinder-desktop.exe` built from the same source and dependencies with path remapping. Packaging still uses the project's Rust toolchain and installed frontend dependencies to generate notices. Keep the ZIP and matching checksum together to verify with `scripts/verify-portable-package.ps1 -Archive <zip-path>`.

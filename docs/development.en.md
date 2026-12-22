@@ -312,7 +312,9 @@ See [system icons and thumbnails](system-visuals.en.md). The desktop obtains sys
 
 ## Portable builds
 
-Run `pnpm package:portable` to build the main application, native Quick Search, and indexing backend into one `StashFinder.exe` and generate an allowlisted ZIP with SHA256 metadata. Output defaults to the ignored `.local/packages/` directory. Existing output directories are rejected. Validate with `scripts/verify-portable-package.ps1 -Archive <zip-path>` without executing packaged programs.
+Run `pnpm package` or `pnpm package:portable` to build the main application, native Quick Search and indexing backend into one `StashFinder.exe`. Each build creates a new directory under `.local/packages/` and refuses to overwrite an existing one. Keep the matching `.zip.sha256` alongside the ZIP. Run `scripts/verify-portable-package.ps1 -Archive <zip-path>` offline to check the archive hash, folder name, allowed files, individual hashes, x64 architecture and build paths without executing packaged programs.
+
+Keep the workspace version in `Cargo.toml`, local packages in `Cargo.lock`, `ui/package.json` and `ui/src-tauri/tauri.conf.json` in sync. Packaging checks the Windows product version and remaps source and toolchain paths only for release builds. `scripts/portable-notices.mjs` generates the [license inventory](third-party.en.md) from Cargo and installed frontend dependencies. Local builds record working tree status. Tag builds require a matching `v<version>` tag and a clean build from source. They upload only the ZIP and its checksum.
 
 Outside the installation directory, `StashFinder.exe` uses the adjacent `data` folder for indexes, preferences, image caches, and WebView2 user data. Existing `portable.json` markers remain supported. Both frontends run as an ordinary user. The first client asks for confirmation before elevating the backend separately. Shared file locks are released when a client exits, including after a crash. On a normal exit, the last client waits for the backend to release the index. See the [portable guide](portable.en.md) for usage and dependencies.
 

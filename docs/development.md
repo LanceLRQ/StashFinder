@@ -312,7 +312,9 @@ cargo build -p stashfinder-store --bin baseline --release --locked
 
 ## 便携构建
 
-运行 `pnpm package:portable` 将主界面、原生快速搜索和索引后台编入同一份 `StashFinder.exe`，生成白名单 ZIP 和 SHA256 清单。默认输出到忽略的 `.local/packages/`；已有输出目录会被拒绝。包验证入口为 `scripts/verify-portable-package.ps1 -Archive <zip路径>`，不执行包内程序。
+运行 `pnpm package` 或 `pnpm package:portable` 将主界面、原生快速搜索和索引后台编入同一份 `StashFinder.exe`。默认输出到 `.local/packages/` 下的新目录，已有目录不会被覆盖。保留同名的 `.zip.sha256`，可运行 `scripts/verify-portable-package.ps1 -Archive <zip路径>` 离线核对整包摘要、目录名、文件白名单、逐文件摘要、x64 架构和编译路径，无需执行包内程序。
+
+更新版本时同步修改 `Cargo.toml` 的工作区版本、`Cargo.lock` 中的本地包、`ui/package.json` 和 `ui/src-tauri/tauri.conf.json`。打包脚本校对 Windows 产品版本，只在发行构建期间重映射源码和工具链路径。`scripts/portable-notices.mjs` 从 Cargo 和已安装的前端依赖生成[许可清单](third-party.md)。本机构建会记录工作区状态。标签构建要求版本与 `v<版本>` 一致，且从干净的源码树编译，只上传 ZIP 和整包摘要。
 
 在安装目录外，`StashFinder.exe` 默认使用旁边的 `data`，也兼容已有的 `portable.json` 标记。该目录保存索引、界面设置、图片缓存及 WebView2 用户数据路径。两个入口均以普通权限运行，首个使用者确认后单独提升后台。共享文件锁随窗口进程退出而释放，最后一个使用者正常退出时会等待后台释放索引。使用和依赖见[便携版说明](portable.md)。
 

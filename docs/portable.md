@@ -2,7 +2,7 @@
 
 [English](portable.en.md)
 
-适用于 Windows 10/11 x64。这是开发阶段的便携构建，尚未完成全部干净系统发布验收。
+本次 Beta 面向 Windows 10/11 x64，尚未完成全部干净系统验收。升级前请先在「目录库」中备份，并保留旧版目录。
 
 1. 将 ZIP 解压到可写目录，例如 `D:\Tools\StashFinder`。也可以只复制 `StashFinder.exe` 到一个空目录，首次运行会在旁边创建 `data`。
 2. 第一次使用时，以普通权限双击 `StashFinder.exe`，选择“启动索引后台”，按 Windows 提示确认 UAC，然后在概览登记需要管理的分区。软件只扫描已登记分区，不会自动导入开发版或安装版的数据。
@@ -47,6 +47,6 @@ NTFS 系统内部暂存的待删除文件不会作为用户文件展示。已经
 
 提升后的后台启用账户已有的备份读取权限，以枚举受保护目录；不授予新的账户权限、不修改源文件 ACL，也不启用还原写入权限。若系统策略未授予该读取权限，后台会报错。
 
-包内 `manifest.json` 记录基础源码提交、是否包含未提交改动、文件大小及 SHA256；`built_from_source=false` 表示使用预先构建的二进制打包。ZIP 旁的 `.sha256` 用于核对完整归档。此开发包未签名；第三方来源见包内说明，完整发布许可和系统矩阵继续在发布阶段收口。
+本版未签名。解压前可在 PowerShell 中运行 `Get-FileHash -Algorithm SHA256 <ZIP路径>`，与同名 `.zip.sha256` 的首列核对。包内 `manifest.json` 记录版本、协议、基础提交、工作区是否有改动及逐文件摘要。`built_from_source=false` 表示使用了预构建程序。分发时请一并保留 `LICENSE`、`THIRD-PARTY-NOTICES.txt`、`PCRE2.txt` 和 `COPYRIGHT-library.html`。
 
-在仓库根目录运行 `pnpm package:portable` 从源码打包。默认输出到 `.local/packages/<时间>/`，每次构建使用新目录。若使用预构建文件，运行 `pnpm package:portable -SkipBuild -BinaryDirectory <目录>`，该目录只需提供 release 构建的 `stashfinder-desktop.exe`，脚本将其打包为 `StashFinder.exe`。用 `scripts/verify-portable-package.ps1 -Archive <zip路径>` 校验归档。
+从源码构建时，在仓库根目录运行 `pnpm install --frozen-lockfile` 和 `pnpm package`。每次构建都会在 `.local/packages/` 下新建一个目录。使用 `pnpm package:portable -SkipBuild -BinaryDirectory <目录>` 时，请提供用同一源码和依赖构建、已重映射路径的 `stashfinder-desktop.exe`。打包仍需本项目的 Rust 工具链和前端依赖来生成许可清单。保留 ZIP 和旁边的校验文件，可用 `scripts/verify-portable-package.ps1 -Archive <zip路径>` 重新核验。
