@@ -141,7 +141,7 @@ The `registered_failures` case in `file_operations_real` is ignored by default a
 
 Foreground development requires an explicit absolute data directory. SCM mode defaults to `%ProgramData%\StashFinder`, which must be provisioned beforehand as a direct child of ProgramData. Disable root ACL inheritance, grant only SYSTEM and Administrators inheritable full control, and disallow reparse points. The GUI reads through the service, not directly from databases. The verification script below provisions isolated protected storage.
 
-`catalog.sqlite` stores registrations; `volumes/<filesystem-id>.sqlite` stores independent filesystem data; `tasks.sqlite` stores tasks, automatic-update policy and paused partitions. SQLite uses WAL/FULL: copying only a live main database is not a backup. Protocol version 20 caps each frame at 2 MiB. Assets, tasks, directory entries and search results are paginated. Update the UI and service together. Existing partition databases migrate transactionally only after ownership validation; mismatched databases are not migrated.
+`catalog.sqlite` stores registrations, `volumes/<filesystem-id>.sqlite` stores independent filesystem data and `tasks.sqlite` stores tasks, automatic-update policy and paused partitions. SQLite uses WAL/FULL, so copying a live main database alone is insufficient for backup. Check `scripts/protocol-version.ps1` or the `protocol` field in the package's `manifest.json` for the protocol version. Each frame is capped at 2 MiB. Assets, tasks, directory entries and search results are paginated. Update the UI and service together. Existing partition databases migrate transactionally only after ownership validation.
 
 ## Library backup, restore and migration
 

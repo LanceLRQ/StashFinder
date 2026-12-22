@@ -141,7 +141,7 @@ Remove-Item Env:SF_M6_MANIFEST
 
 开发模式必须显式指定绝对数据目录。SCM 模式默认 `%ProgramData%\StashFinder`，需预先创建；目录必须直接位于 ProgramData 下、禁用根目录 ACL 继承，仅允许 SYSTEM 和 Administrators 完全控制并向子项继承，不能包含重解析点。GUI 通过服务读取数据，不直接打开数据库。下面的验证脚本会创建独立的受保护目录。
 
-`catalog.sqlite` 保存登记，`volumes/<filesystem-id>.sqlite` 保存独立文件系统数据，`tasks.sqlite` 保存任务、自动更新策略和暂停状态。SQLite 使用 WAL/FULL；不能只复制活动的主数据库文件作为备份。协议版本为 20，单帧上限为 2 MiB。资产、任务、目录条目和搜索结果分页读取。请同时更新界面和服务。旧分区库经归属核验后事务迁移；归属不符的库不会被迁移。
+`catalog.sqlite` 保存登记，`volumes/<filesystem-id>.sqlite` 保存独立文件系统数据，`tasks.sqlite` 保存任务、自动更新策略和暂停状态。SQLite 使用 WAL/FULL，不能只复制活动的主数据库文件作为备份。协议版本以 `scripts/protocol-version.ps1` 和发行包 `manifest.json` 的 `protocol` 为准，单帧上限为 2 MiB。资产、任务、目录条目和搜索结果分页读取。请同时更新界面和服务。旧分区库经归属核验后事务迁移，归属不符的库不会被迁移。
 
 ## 目录库备份、恢复和迁移
 

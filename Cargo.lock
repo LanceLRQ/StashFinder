@@ -3026,7 +3026,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stashfinder-core"
-version = "0.0.1"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3038,7 +3038,7 @@ dependencies = [
 
 [[package]]
 name = "stashfinder-desktop"
-version = "0.0.1"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3061,7 +3061,7 @@ dependencies = [
 
 [[package]]
 name = "stashfinder-native-search"
-version = "0.0.1"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3074,7 +3074,7 @@ dependencies = [
 
 [[package]]
 name = "stashfinder-service"
-version = "0.0.1"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -3092,7 +3092,7 @@ dependencies = [
 
 [[package]]
 name = "stashfinder-store"
-version = "0.0.1"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -3110,7 +3110,7 @@ dependencies = [
 
 [[package]]
 name = "stashfinder-windows"
-version = "0.0.1"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "png",

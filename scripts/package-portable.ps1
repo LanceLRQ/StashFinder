@@ -16,18 +16,30 @@ $version = (Get-Content -LiteralPath (Join-Path $projectRoot 'ui\src-tauri\tauri
 $protocol = & (Join-Path $PSScriptRoot 'protocol-version.ps1')
 Push-Location $projectRoot
 try {
+    $uiVersion = (Get-Content -LiteralPath 'ui\package.json' -Raw | ConvertFrom-Json).version
+    $workspace = & cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $uiVersion -cne $version -or @($workspace.packages | Where-Object { $_.version -cne $version }).Count) {
+        throw 'Rust, UI and Tauri versions must match.'
+    }
     if (-not $SkipBuild) {
         if ($BinaryDirectory -ne (Join-Path $projectRoot 'target\release')) { throw 'Custom BinaryDirectory requires -SkipBuild.' }
         & pnpm --dir ui run tauri build --no-bundle -- -- --locked
         if ($LASTEXITCODE -ne 0) { throw 'Desktop release build failed.' }
     }
+    $binary = Join-Path $BinaryDirectory 'stashfinder-desktop.exe'
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($binary)
+    if ($info.ProductName -cne 'StashFinder' -or $info.ProductVersion -cne $version) { throw 'Unexpected executable product or version.' }
     $revision = (& git rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0) { throw 'Cannot determine source revision.' }
     $modified = [bool](@(& git status --porcelain).Count)
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot determine working tree status.' }
+    if ($env:GITHUB_REF_TYPE -eq 'tag' -and ($SkipBuild -or $modified -or $env:GITHUB_REF_NAME -cne "v$version")) {
+        throw 'Tag builds require a clean source build matching the version tag.'
+    }
     $name = 'StashFinder-' + $version + '-windows-x64-portable'
     $folder = Join-Path $OutputDirectory $name
     $sources = [ordered]@{
-        'StashFinder.exe' = (Join-Path $BinaryDirectory 'stashfinder-desktop.exe')
+        'StashFinder.exe' = $binary
         'README.md' = (Join-Path $projectRoot 'docs\portable.md')
         'README.en.md' = (Join-Path $projectRoot 'docs\portable.en.md')
         'LICENSE' = (Join-Path $projectRoot 'LICENSE')
