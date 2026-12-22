@@ -302,6 +302,10 @@ cargo build -p stashfinder-store --bin baseline --release --locked
 
 搜索语法见 [搜索帮助](search.md)。验证类型编辑重启恢复、跨分区组合查重、零与未知大小、正则错误、全局列排序、远距离滚动与跨页选择、取消旧查询。常规批量页按 16 KiB 分批，超出预算的单条结果单独返回。测试设备枚举整体失败时，健康的本地索引仍可搜索和复制文本路径，连接显示为未确认。仅在线筛选和实际文件操作不可用，资产目录读取失败会单独报错。百万／千万生产查询缓存的复现步骤与限制见 [查询基线](query-performance.md)。
 
+主窗口和快速搜索的原生列表超过 256 行时，UI Automation 只枚举可见行，`GetSelection` 只返回其中的选中项。访问屏幕外的行时，对 `ItemContainer` 使用从 1 开始的 `PositionInSet` 或 `SelectionItemIsSelected=true`，再调用 `VirtualizedItem.Realize`。等待异步分页完成后读取名称或通过 `Grid` 读取详细信息列。按名称查找请用搜索框。
+
+在交互式 Windows 桌面运行 `cargo test --locked -p stashfinder-desktop --bin stashfinder-desktop large_search_exposes -- --ignored --nocapture --test-threads=1`，验证百万行列表的可见范围、末行定位和操作。测试拦截打开命令。
+
 ## 图标、缩略图和缓存
 
 见 [系统图标与缩略图](system-visuals.md)。普通权限桌面端获取系统图像，后台只读解引用条目；协议 8 增加图片记录接口和搜索结果修订号。图片经过桌面桥接返回，不经过后台通信帧，也不存入分区数据库。专项测试和在线／离线 GUI 验证步骤见该文档。

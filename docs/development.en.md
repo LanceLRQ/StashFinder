@@ -302,6 +302,10 @@ Partition schema version 5 adds an object-to-path index while preserving records
 
 See [search help](search.en.md). Verify category persistence across restart, cross-partition joint duplicate keys, zero and unknown sizes, regex errors, global column sorting, distant scrolling and cross-page selection, and cancellation. Regular batches target 16 KiB. A larger result travels on its own page. If device discovery fails, verify that healthy local indexes remain searchable and paths can be copied as text. Connections appear unconfirmed. Online-only filtering and physical file operations are unavailable. Catalog read errors surface separately. See the [query baseline](query-performance.en.md) for million/ten-million-row reproduction and limits.
 
+For native lists with more than 256 rows in the main window and Quick Search, UI Automation enumerates visible rows only. `GetSelection` reports selected rows in that range. To reach an offscreen row, query `ItemContainer` by one-based `PositionInSet` or `SelectionItemIsSelected=true`, then call `VirtualizedItem.Realize`. Wait for the page to load before reading the name or using `Grid` to access columns in Details view. Use the search box for name searches.
+
+Run `cargo test --locked -p stashfinder-desktop --bin stashfinder-desktop large_search_exposes -- --ignored --nocapture --test-threads=1` on an interactive Windows desktop to verify the viewport, navigation to the last row and actions in a million-row list. The test intercepts the Open command.
+
 ## Icons, thumbnails, and cache
 
 See [system icons and thumbnails](system-visuals.en.md). The desktop obtains system images without elevation; the service only resolves indexed records for reading. Protocol 8 adds the image-record interface and search-result revisions. Images use the desktop bridge, outside the service's IPC frames and partition databases. The linked guide includes focused tests and online/offline GUI verification steps.

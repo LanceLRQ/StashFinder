@@ -106,11 +106,8 @@ impl Drop for Images {
 }
 
 #[cfg(test)]
-#[test]
-#[ignore = "runs an isolated Win32 list and the local Shell icon provider"]
-fn visible_type_icons() -> Result<()> {
+pub(super) fn search_list_fixture() -> Result<(tempfile::TempDir, Rc<Desktop>)> {
     use stashfinder_core::index::{SearchHit, SearchRow};
-    use std::time::{Duration, Instant};
     let dir = tempfile::tempdir()?;
     // SAFETY: This test owns the hidden window, controls and message loop on one thread.
     unsafe {
@@ -127,15 +124,18 @@ fn visible_type_icons() -> Result<()> {
         chrome::register_classes(instance)?;
         inspector::register_inspector_class(instance)?;
         let name = w!("StashFinderIconTest");
-        assert_ne!(
-            RegisterClassW(&WNDCLASSW {
-                hInstance: instance,
-                lpszClassName: name,
-                lpfnWndProc: Some(window_proc),
-                ..Default::default()
-            }),
-            0
-        );
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            assert_ne!(
+                RegisterClassW(&WNDCLASSW {
+                    hInstance: instance,
+                    lpszClassName: name,
+                    lpfnWndProc: Some(window_proc),
+                    ..Default::default()
+                }),
+                0
+            );
+        });
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             name,
@@ -201,6 +201,20 @@ fn visible_type_icons() -> Result<()> {
             .add(Page::Search(Box::new(search)), &prefs);
         app.rebuild_tabs();
         app.layout();
+        Ok((dir, app))
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "runs an isolated Win32 list and the local Shell icon provider"]
+fn visible_type_icons() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let (_dir, app) = search_list_fixture()?;
+    let hwnd = app.hwnd;
+    let prefs = Preferences::default();
+    // SAFETY: This test owns the hidden window and pumps its messages on the creating thread.
+    unsafe {
         let mut cold = vec![];
         let mut warm = vec![];
         for _ in 0..10 {
@@ -523,19 +537,9 @@ impl Desktop {
         if self.images.size.get() <= 18 {
             return None;
         }
-        // In icon view the top index is always zero and cache hints may cover
-        // just one repainted item. Use the actual grid, including partial rows.
-        let mut client = RECT::default();
-        let mut origin = POINT::default();
-        // SAFETY: The list belongs to this thread and both outputs live through the calls.
-        let _ = unsafe { GetClientRect(self.list, &mut client) };
-        send(self.list, LVM_GETORIGIN, 0, (&raw mut origin) as isize);
-        let spacing = send(self.list, LVM_GETITEMSPACING, 0, 0) as u32;
-        let width = (spacing & 0xffff).max(1) as usize;
-        let height = (spacing >> 16).max(1) as usize;
-        let columns = (client.right as usize / width).max(1);
-        let offset = origin.y.max(0) as usize;
-        Some((columns, height, offset, client.bottom as usize))
+        Some(stashfinder_windows::list_accessibility::grid_metrics(
+            self.list,
+        ))
     }
     pub(super) fn visible_range(&self) -> (usize, usize) {
         if let Some((columns, height, offset, viewport)) = self.grid_metrics() {

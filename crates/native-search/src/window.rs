@@ -296,6 +296,7 @@ pub(super) fn run(endpoint: Endpoint, initial: Option<Location>) -> Result<()> {
             let _ = ShowWindow(control, SW_HIDE);
         }
         SetWindowSubclass(edit, Some(edit_proc), 1, 0).ok()?;
+        stashfinder_windows::list_accessibility::install(list, OPEN)?;
         SendMessageW(
             edit,
             EM_SETCUEBANNER,

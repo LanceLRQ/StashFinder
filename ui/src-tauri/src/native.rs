@@ -5,6 +5,8 @@ mod files;
 mod images;
 mod inspector;
 mod library;
+#[cfg(test)]
+mod list_accessibility_tests;
 mod menus;
 mod modals;
 mod operations;
@@ -572,6 +574,7 @@ impl Desktop {
             0,
             (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP) as isize,
         );
+        stashfinder_windows::list_accessibility::install(list, files::OPEN)?;
 
         let tree = make(
             233,
