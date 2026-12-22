@@ -81,10 +81,19 @@ fn checked(base: &Path, selected: Option<&Path>, protected: bool) -> Result<Path
 }
 
 pub fn resolve(base: &Path, protected: bool) -> Result<PathBuf> {
-    match location(base)? {
-        None => Ok(base.to_owned()),
-        Some(state) => checked(base, state.current.as_deref(), protected),
+    if let Some(state) = location(base)? {
+        return checked(base, state.current.as_deref(), protected);
     }
+    // First launch creates the catalog before the task database. Never reset
+    // update policy to its defaults if registrations or child stores remain.
+    let volumes = base.join("volumes");
+    if !base.join("tasks.sqlite").try_exists()?
+        && (!volumes.try_exists()? || fs::read_dir(volumes)?.next().is_none())
+        && (!base.join("catalog.sqlite").try_exists()? || Catalog::read(base)?.list()?.is_empty())
+    {
+        return Ok(base.to_owned());
+    }
+    checked(base, None, protected)
 }
 
 pub fn switch(base: &Path, change: Change<'_>, protected: bool) -> Result<PathBuf> {

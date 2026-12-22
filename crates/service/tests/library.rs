@@ -75,6 +75,30 @@ fn switching_waits_for_the_backend_preserves_both_libraries_and_can_roll_back() 
 }
 
 #[test]
+fn default_library_does_not_reset_policy_or_registrations_after_partial_loss() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = tmp.path();
+    assert_eq!(library::resolve(base, false)?, base);
+    Catalog::open(base)?;
+    // A first launch may stop between catalog and task initialization.
+    assert_eq!(library::resolve(base, false)?, base);
+    Tasks::open(base)?.set_enabled(false)?;
+    let child = base.join("volumes/fixture.sqlite");
+    stashfinder_store::volume::Volume::create(&child, "{}")?;
+    for name in ["tasks.sqlite", "catalog.sqlite", "volumes"] {
+        let path = base.join(name);
+        let displaced = base.join("missing");
+        fs::rename(&path, &displaced)?;
+        assert!(library::resolve(base, false).is_err(), "missing {name}");
+        assert!(!path.exists());
+        fs::rename(&displaced, &path)?;
+        assert_eq!(library::resolve(base, false)?, base);
+        assert!(!Tasks::open(base)?.enabled()?);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_corrupt_selection_cannot_initialize_a_new_catalog() -> Result<()> {
     let root = tempfile::tempdir()?;
     fs::write(root.path().join("library-location.json"), "{")?;

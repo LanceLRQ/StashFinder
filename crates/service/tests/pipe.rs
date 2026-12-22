@@ -330,6 +330,7 @@ async fn long_scan_paths_round_trip_through_search_directory_and_records() -> an
     }
     let data = tempfile::tempdir()?;
     let mut catalog = Catalog::open(data.path())?;
+    stashfinder_store::tasks::Tasks::open(data.path())?;
     let mut device = offline_volume();
     device.identity.filesystem = Some("exFAT".into());
     let row = catalog.prepare(&device, "Archive")?;
@@ -465,6 +466,7 @@ async fn rename_over_real_pipe_survives_process_termination_and_restart() {
     use stashfinder_windows::ipc::{request, snapshot};
     let data = tempfile::tempdir().unwrap();
     let mut catalog = Catalog::open(data.path()).unwrap();
+    stashfinder_store::tasks::Tasks::open(data.path()).unwrap();
     let row = catalog.prepare(&offline_volume(), "Before").unwrap();
     catalog.finish(&row.partition_id).unwrap();
     {
