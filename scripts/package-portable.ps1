@@ -23,8 +23,22 @@ try {
     }
     if (-not $SkipBuild) {
         if ($BinaryDirectory -ne (Join-Path $projectRoot 'target\release')) { throw 'Custom BinaryDirectory requires -SkipBuild.' }
-        & pnpm --dir ui run tauri build --no-bundle -- -- --locked
-        if ($LASTEXITCODE -ne 0) { throw 'Desktop release build failed.' }
+        # Encoded flags keep paths with spaces intact. Scope remapping to this release build.
+        $originalFlags = $env:CARGO_ENCODED_RUSTFLAGS
+        $cargoHome = if ($env:CARGO_HOME) { [IO.Path]::GetFullPath($env:CARGO_HOME) } else { Join-Path $HOME '.cargo' }
+        $sysroot = & rustc --print sysroot
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot locate the Rust toolchain.' }
+        try {
+            $flags = @(
+                if ($originalFlags) { $originalFlags } elseif ($env:RUSTFLAGS) { $env:RUSTFLAGS.Trim() -split '\s+' }
+                "--remap-path-prefix=$projectRoot=/workspace"
+                "--remap-path-prefix=$cargoHome=/cargo"
+                "--remap-path-prefix=$sysroot=/toolchain"
+            )
+            $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
+            & pnpm --dir ui run tauri build --no-bundle -- -- --locked
+            if ($LASTEXITCODE -ne 0) { throw 'Desktop release build failed.' }
+        } finally { $env:CARGO_ENCODED_RUSTFLAGS = $originalFlags }
     }
     $binary = Join-Path $BinaryDirectory 'stashfinder-desktop.exe'
     $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($binary)
