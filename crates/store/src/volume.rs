@@ -3,6 +3,9 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{path::Path, time::Duration};
 
+#[cfg(test)]
+mod tests;
+
 pub struct Volume {
     pub(crate) db: Connection,
     pub(crate) file_changes: Option<crate::search::FileChanges>,
