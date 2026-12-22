@@ -467,10 +467,17 @@ impl ResultSet {
                     || entry.created.is_some() && other.created == entry.created)
         };
         if self.rows.get(offset).is_some_and(matches) {
-            Ok(Some(offset))
-        } else {
-            Ok(self.rows.iter().position(matches))
+            return Ok(Some(offset));
         }
+        // Insertions or removals before the selection leave its distance from
+        // the end unchanged. Verify identity before falling back to a scan.
+        let from_end = previous.len() - offset;
+        if let Some(shifted) = self.len().checked_sub(from_end)
+            && matches(&self.rows[shifted])
+        {
+            return Ok(Some(shifted));
+        }
+        Ok(self.rows.iter().position(matches))
     }
     pub fn reference(&self, offset: usize) -> Result<stashfinder_core::file_operations::EntryRef> {
         let row = self.rows.get(offset).context("所选搜索位置无效")?;
