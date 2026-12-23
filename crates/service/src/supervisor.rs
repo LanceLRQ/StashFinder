@@ -860,6 +860,10 @@ fn run(shared: Arc<Shared>, factory: Box<SourceFactory>, scan_factory: Box<ScanF
     });
 }
 
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(5u64.saturating_pow(failures).min(300))
+}
+
 fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactory, worker: usize) {
     let mut failures: HashMap<String, (u32, Instant)> = HashMap::new();
     let mut last_check = Instant::now() - Duration::from_secs(3);
@@ -943,9 +947,10 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
             for step in 0..candidates.len() {
                 let asset = candidates[(position + step) % candidates.len()];
                 let id = &asset.registration.partition_id;
-                if failures.get(id).is_some_and(|(n, at)| {
-                    *n >= 3 || at.elapsed() < Duration::from_secs(5u64.pow(*n))
-                }) {
+                if failures
+                    .get(id)
+                    .is_some_and(|(n, at)| at.elapsed() < retry_delay(*n))
+                {
                     continue;
                 }
                 if !shared
@@ -1094,7 +1099,7 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
                             state.phase = "failed".into();
                             state.error = Some(format!("{e:#}"));
                         }
-                        let count = failures.get(id).map_or(1, |(n, _)| n + 1);
+                        let count = failures.get(id).map_or(1, |(n, _)| n.saturating_add(1));
                         failures.insert(id.clone(), (count, Instant::now()));
                         let _ = shared.with_tasks(|t| {
                             let kind = if matches!(detected_mode, IndexMode::ScanOnly) {
@@ -1384,7 +1389,9 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
                             status.phase = "failed".into();
                             status.error = Some(format!("{e:#}"));
                         }
-                        let count = failures.get(&task.partition_id).map_or(1, |(n, _)| n + 1);
+                        let count = failures
+                            .get(&task.partition_id)
+                            .map_or(1, |(n, _)| n.saturating_add(1));
                         failures.insert(task.partition_id.clone(), (count, Instant::now()));
                         t.set_state(&task.id, "failed", Some(&format!("{e:#}")))
                     }
@@ -1400,6 +1407,13 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[test]
+    fn automatic_retries_continue_after_three_failures_with_bounded_delay() {
+        for (attempt, seconds) in [(1, 5), (2, 25), (3, 125), (4, 300), (u32::MAX, 300)] {
+            assert_eq!(retry_delay(attempt), Duration::from_secs(seconds));
+        }
+    }
 
     #[test]
     fn search_waits_only_for_its_partition_and_can_cancel() {

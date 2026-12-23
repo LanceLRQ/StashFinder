@@ -478,6 +478,68 @@ async fn automatic_sync_reuses_the_source_and_notifies_after_publication() {
 }
 
 #[test]
+#[ignore = "exercises the real 5, 25 and 125 second retry delays"]
+fn automatic_sync_recovers_after_three_failures_without_restart() {
+    use stashfinder_store::{tasks::Tasks, volume::Volume};
+    let (dir, snapshot, path, generation, failed) = failed_incremental_fixture(1);
+    let id = &snapshot.assets[0].registration.partition_id;
+    let mut tasks = Tasks::open(dir.path()).unwrap();
+    tasks.set_state(&failed, "completed", None).unwrap();
+    tasks.set_enabled(true).unwrap();
+    let db = Volume::open(&path).unwrap();
+    let (opened, attempts) = std::sync::mpsc::channel();
+    let worker = Runner::start_with_source(dir.path().into(), move |_| {
+        opened.send(Instant::now()).unwrap();
+        Ok(Box::new(Disk(
+            Arc::default(),
+            Arc::new(AtomicBool::new(true)),
+            0..=200,
+            None,
+        )))
+    });
+    let fault = rusqlite::Connection::open(&path).unwrap();
+    fault
+        .execute_batch(
+            "CREATE TRIGGER reject_cursor BEFORE UPDATE OF next_usn ON generations
+         BEGIN SELECT RAISE(ABORT, 'fixture cursor failure'); END;",
+        )
+        .unwrap();
+    wait_until(|| worker.ready());
+    worker.observe(snapshot.clone());
+    let failures = || {
+        tasks
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|t| {
+                t.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("fixture cursor failure"))
+            })
+            .count()
+    };
+    attempts.recv_timeout(Duration::from_secs(10)).unwrap();
+    wait_until(|| failures() == 1);
+    worker.pause(id, true, &snapshot).unwrap();
+    assert!(matches!(
+        attempts.recv_timeout(Duration::from_secs(8)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    worker.pause(id, false, &snapshot).unwrap();
+    let second = attempts.recv_timeout(Duration::from_secs(10)).unwrap();
+    let third = attempts.recv_timeout(Duration::from_secs(35)).unwrap();
+    assert!(third.duration_since(second) >= Duration::from_secs(25));
+    wait_until(|| failures() == 3);
+    assert_eq!(db.cursor(generation).unwrap().unwrap().next, 100);
+    fault.execute_batch("DROP TRIGGER reject_cursor").unwrap();
+    let retry = attempts.recv_timeout(Duration::from_secs(135)).unwrap();
+    assert!(retry.duration_since(third) >= Duration::from_secs(125));
+    wait_until(|| db.cursor(generation).unwrap().unwrap().next == 200);
+    wait_until(|| worker.status(id).phase == "ready");
+    assert_eq!(db.active_generation().unwrap(), Some(generation));
+}
+
+#[test]
 fn retry_incremental_with_a_valid_cursor_keeps_the_active_generation() {
     let (dir, snapshot, path, generation, failed) = failed_incremental_fixture(1);
     let partition = &snapshot.assets[0].registration.partition_id;
