@@ -358,6 +358,20 @@ impl Volume {
             "UPDATE generations SET complete=0,revision=revision+1 WHERE id=?1",
             [generation],
         )?;
+        // Native IDs are little-endian bytes, so source order scatters writes
+        // across the B-tree. Stable sorting also preserves the last observation
+        // when a batch contains several hard links to the same object.
+        let mut objects = objects.iter().collect::<Vec<_>>();
+        objects.sort_by(|a, b| a.id.cmp(&b.id));
+        if replace_links {
+            // Detach moved directories before pruning their old ancestors.
+            // Parent links are checked at commit, after reattaching the subtrees.
+            let mut detach =
+                tx.prepare_cached("DELETE FROM paths WHERE generation=?1 AND object=?2")?;
+            for object in &objects {
+                detach.execute(params![generation, object.id])?;
+            }
+        }
         for id in removed {
             invalidated.remove(id.as_slice());
             // Keep the small recursive frontier outermost so each lookup uses paths_parent.
@@ -371,11 +385,6 @@ impl Volume {
                 params![generation, id],
             )?;
         }
-        // Native IDs are little-endian bytes, so source order scatters writes
-        // across the B-tree. Stable sorting also preserves the last observation
-        // when a batch contains several hard links to the same object.
-        let mut objects = objects.iter().collect::<Vec<_>>();
-        objects.sort_by(|a, b| a.id.cmp(&b.id));
         // Journal replay commonly touches only NTFS IDs with complete metadata.
         let (mut may_have_native_ids, may_have_pending) = if content_changes.is_empty() {
             (true, true)
@@ -397,10 +406,6 @@ impl Volume {
                     video_current=CASE WHEN ?9 THEN NULL ELSE objects.video_current END",
         )?;
         for object in objects {
-            if replace_links {
-                tx.prepare_cached("DELETE FROM paths WHERE generation=?1 AND object=?2")?
-                    .execute(params![generation, object.id])?;
-            }
             ensure!(!object.id.is_empty(), "文件 ID 为空");
             let changed = invalidated.remove(object.id.as_slice());
             write_object.execute(params![

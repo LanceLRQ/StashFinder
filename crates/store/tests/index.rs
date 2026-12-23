@@ -202,7 +202,29 @@ fn directory_deltas_refresh_descendants_and_preserve_external_links() {
         hits(&moved, "new item.txt")[0].path,
         r"older\New\子目录\item.txt"
     );
-    let deleted = apply(&mut db, &moved, 4, &[], &[], &[vec![2]]);
+    // A single USN batch can move the subtree out, add a deeply nested file,
+    // and remove the old parent without mentioning the unchanged descendants.
+    let installed = apply(
+        &mut db,
+        &moved,
+        4,
+        &[object(2, true, None), object(7, false, Some(9))],
+        &[
+            entry(20, 2, Some(1), "installed"),
+            entry(70, 7, Some(30), "added.txt"),
+        ],
+        &[vec![5]],
+    );
+    assert_eq!(
+        hits(&installed, "added.txt")[0].path,
+        r"installed\子目录\added.txt"
+    );
+    assert_eq!(
+        hits(&installed, "item.txt")[0].path,
+        r"installed\子目录\item.txt"
+    );
+    assert!(hits(&installed, "older").is_empty());
+    let deleted = apply(&mut db, &installed, 5, &[], &[], &[vec![2]]);
     assert!(hits(&deleted, "item.txt").is_empty());
     assert_eq!(hits(&deleted, "outside")[0].path, "outside.txt");
     let cancel = AtomicBool::new(false);
@@ -216,7 +238,7 @@ fn directory_deltas_refresh_descendants_and_preserve_external_links() {
     let added = apply(
         &mut db,
         &restored,
-        5,
+        6,
         &[object(6, true, None)],
         &[entry(60, 6, Some(1), "fresh")],
         &[],
