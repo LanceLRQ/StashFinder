@@ -470,16 +470,18 @@ mod tests {
                         .with_context(|| format!("读取所选项目 {selection:?}"))?;
                 assert_eq!(actual.GetCount()? as usize, selection.len());
                 use std::os::windows::ffi::OsStringExt;
-                let mut actual_paths = Vec::with_capacity(selection.len());
-                for index in 0..selection.len() {
+                for (index, expected) in selection.iter().enumerate() {
                     let raw = actual
                         .GetItemAt(index as u32)?
                         .GetDisplayName(SIGDN_FILESYSPATH)?;
                     let display = std::ffi::OsString::from_wide(raw.as_wide());
                     windows::Win32::System::Com::CoTaskMemFree(Some(raw.0.cast()));
-                    actual_paths.push(PathBuf::from(display));
+                    // The Shell can expand an 8.3 alias in the temporary directory.
+                    assert_eq!(
+                        Path::new(&display).canonicalize()?,
+                        expected.canonicalize()?
+                    );
                 }
-                assert_eq!(actual_paths, selection);
             }
         }
         Ok(())
