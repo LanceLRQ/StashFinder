@@ -154,6 +154,7 @@ struct DirectoryLink {
 pub(crate) struct FileChanges {
     generation: i64,
     batches: i64,
+    pub(crate) start_cursor: Option<Cursor>,
     objects: HashSet<Vec<u8>>,
     previous: Vec<Vec<u8>>,
     directories: HashMap<Vec<u8>, DirectoryLink>,
@@ -296,8 +297,8 @@ impl SearchIndex {
             return Ok(None);
         };
         if self.partial
-            || self.needs_validation
-            || changes.generation != self.generation
+            || (self.needs_validation && self.retry_cursor.is_none())
+            || (changes.batches > 0 && changes.generation != self.generation)
             || changes
                 .previous
                 .iter()
@@ -306,16 +307,29 @@ impl SearchIndex {
             return Ok(None);
         }
         let tx = db.db.unchecked_transaction()?;
+        if db.active_generation()? != Some(self.generation) {
+            return Ok(None);
+        }
         let (revision, completed, phase): (i64, Option<i64>, String) = tx.query_row(
             "SELECT revision,completed,phase FROM generations WHERE id=?1",
             [self.generation],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         // Each committed batch and the final publication advance the revision once.
-        if phase != "ready"
-            || db.active_generation()? != Some(self.generation)
-            || revision != self.revision + changes.batches + 1
-        {
+        if phase != "ready" || revision != self.revision + changes.batches + 1 {
+            return Ok(None);
+        }
+        if let Some(saved) = &self.retry_cursor {
+            // With no batches, only the ready publication may have changed.
+            let same_cursor = if changes.batches == 0 {
+                db.cursor(self.generation)?.as_ref() == Some(saved)
+            } else {
+                changes.start_cursor.as_ref() == Some(saved)
+            };
+            if !same_cursor {
+                return Ok(None);
+            }
+        } else if changes.batches == 0 {
             return Ok(None);
         }
         let mut edits: BTreeMap<_, _> = changes
@@ -490,15 +504,77 @@ fn failed_sync_fixture() -> Result<(tempfile::TempDir, Volume, SearchIndex)> {
     Ok((dir, db, old))
 }
 
+#[cfg(test)]
+fn remove_file(db: &mut Volume, generation: i64) -> Result<()> {
+    db.apply_incremental(
+        generation,
+        crate::volume::Changes {
+            objects: &[],
+            entries: &[],
+            removed: &[vec![2]],
+            pending: &[],
+            replace_links: false,
+            cursor: Some(&Cursor {
+                journal: vec![1],
+                next: 12,
+            }),
+        },
+    )
+}
+
 #[test]
 fn failed_sync_shares_pages_until_a_verified_retry() -> Result<()> {
-    let (_dir, db, old) = failed_sync_fixture()?;
+    let (_dir, mut db, old) = failed_sync_fixture()?;
     let stale = old.after_sync_failure(&db)?.expect("no batch committed");
     assert!(!old.needs_validation && stale.needs_validation);
     assert_eq!(old.revision, stale.revision);
     assert!(Arc::ptr_eq(&old.entries.0[0], &stale.entries.0[0]));
     assert!(Arc::ptr_eq(&old.directories, &stale.directories));
     assert!(Arc::ptr_eq(&old.links, &stale.links));
+
+    db.track_file_changes();
+    remove_file(&mut db, old.generation)?;
+    db.finish_incremental(old.generation)?;
+    let recovered = stale.refresh_files(&db)?.expect("complete delta");
+    assert!(!recovered.needs_validation);
+    assert_eq!(recovered.record_count(), 0);
+    assert_eq!(stale.record_count(), 1);
+    assert!(Arc::ptr_eq(&old.directories, &recovered.directories));
+    Ok(())
+}
+
+#[test]
+fn failed_sync_rejects_a_partial_commit_and_a_different_start_cursor() -> Result<()> {
+    let (_dir, mut db, old) = failed_sync_fixture()?;
+    let stale = old.after_sync_failure(&db)?.unwrap();
+    db.db.execute_batch("UPDATE generations SET next_usn=11")?;
+    assert!(stale.after_sync_failure(&db)?.is_none());
+    db.track_file_changes();
+    remove_file(&mut db, old.generation)?;
+    db.mark_stale(old.generation, "second page failed", false)?;
+    assert!(old.after_sync_failure(&db)?.is_none());
+    assert_eq!(SearchIndex::load(&db)?.unwrap().record_count(), 0);
+    db.finish_incremental(old.generation)?;
+    assert!(stale.refresh_files(&db)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn failed_sync_requires_the_saved_cursor_even_if_no_files_changed() -> Result<()> {
+    let (_dir, mut db, old) = failed_sync_fixture()?;
+    let stale = old.after_sync_failure(&db)?.unwrap();
+    let loaded = SearchIndex::load(&db)?.unwrap();
+    db.track_file_changes();
+    db.finish_incremental(old.generation)?;
+    let recovered = stale.refresh_files(&db)?.expect("validated with no events");
+    assert!(!recovered.needs_validation);
+    assert_eq!(recovered.revision, old.revision + 1);
+    assert!(loaded.refresh_files(&db)?.is_none());
+    db.db.execute_batch("UPDATE generations SET next_usn=11")?;
+    assert!(stale.refresh_files(&db)?.is_none());
+    db.db
+        .execute_batch("UPDATE generations SET journal=x'02', next_usn=10")?;
+    assert!(stale.refresh_files(&db)?.is_none());
     Ok(())
 }
 

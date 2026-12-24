@@ -464,12 +464,22 @@ impl Volume {
         if let Some(cursor) = cursor {
             ensure!(cursor.next >= 0, "USN 游标无效");
             if incremental {
-                let valid: bool = tx.query_row(
-                    "SELECT journal=?2 AND next_usn<=?3 FROM generations WHERE id=?1",
-                    params![generation, cursor.journal, cursor.next],
-                    |r| r.get(0),
-                )?;
-                ensure!(valid, "增量日志或游标不连续");
+                let previous = tx
+                    .query_row(
+                        "SELECT next_usn FROM generations WHERE id=?1 AND journal=?2 AND next_usn<=?3",
+                        params![generation, cursor.journal, cursor.next],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .context("增量日志或游标不连续")?;
+                if let Some(changes) = &mut tracked
+                    && changes.start_cursor.is_none()
+                {
+                    changes.start_cursor = Some(Cursor {
+                        journal: cursor.journal.clone(),
+                        next: previous,
+                    });
+                }
             }
             ensure!(
                 tx.execute(
