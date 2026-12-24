@@ -4,29 +4,35 @@
 
 StashFinder catalogs drives on Windows. Say you remember saving a video but can't remember which external drive holds it. If you've already indexed that drive, you can look up the partition and path now and plug it in when you need to open the file.
 
+## Download v0.1.0-beta.2 (pre-release)
+
+[Windows x64 portable ZIP](https://github.com/LanceLRQ/StashFinder/releases/download/v0.1.0-beta.2/StashFinder-0.1.0-beta.2-windows-x64-portable.zip) · [SHA-256 checksum](https://github.com/LanceLRQ/StashFinder/releases/download/v0.1.0-beta.2/StashFinder-0.1.0-beta.2-windows-x64-portable.zip.sha256) · [Release notes in English and Chinese](https://github.com/LanceLRQ/StashFinder/releases/tag/v0.1.0-beta.2)
+
+This beta is portable only and runs on Windows 10 and 11 (x64). The executable is unsigned. Testing on clean Windows installations is still in progress. Before extracting the ZIP, run `Get-FileHash .\StashFinder-0.1.0-beta.2-windows-x64-portable.zip -Algorithm SHA256` in PowerShell and compare the result with the first field in the checksum file.
+
+**Upgrading from a previous portable build?** Back up your data and keep the old folder. Exit the old version from the system tray and close all Quick Search windows. Extract the new ZIP into a new folder, then copy the entire old `data/` folder into it. If your library is stored elsewhere, keep that external index folder too. [Portable guide](docs/portable.en.md)
+
+## What's new
+
+- **Native workspace.** Overview, Browse, Search and Tasks share one window. You can opt in to restoring browsing tabs and locations at startup. Background updates preserve the selection and scroll position where possible.
+- **Search.** Switch between all registered partitions, a single partition and the current folder. File type filters support custom expressions and macros.
+- **Library management.** Back up a running library, restore it, migrate it or roll back. StashFinder stops writes before switching and keeps the previous library. Backups are unencrypted and contain file names, paths and settings. They exclude source files and thumbnails. [Library guide](docs/development.en.md#library-backup-restore-and-migration)
+- **Indexing.** Fixed a problem that could prevent rebuilds from finishing on busy drives. Failed incremental updates retry at increasing intervals and reuse unchanged index data.
+- **Thumbnails.** The temporary browsing cache and long-term offline library are separate. Long-term storage is off by default. Use **Tools → Settings → Image cache** to set a limit, clean up or compact the library. A limit reserves no disk space.
+
 ## Getting started
 
-You need Windows 10 or 11 (x64). Double-click the app to open the native Windows workspace with Overview, Browse, Search, and Tasks tabs in one window. Set up the build tools and run these commands from the repository root. [Development guide](docs/development.en.md)
+1. Extract the entire ZIP to a writable folder and open `StashFinder.exe` as a regular user. Choose **启动索引后台** (Start indexing backend) and approve the Windows administrator prompt. The main window stays unprivileged.
+2. In **概览 → 登记分区…** (Overview → Register partitions), select the partitions you want and leave automatic initial indexing enabled. Once indexing finishes, double-click a partition to browse it, or enter a query in the overview and press Enter.
+3. Open `QuickSearch.cmd` to search independently. Both entry points share the same library, stored by default in the adjacent `data/` folder.
 
-```powershell
-pnpm install --frozen-lockfile
-pnpm package
-```
-
-- This beta ships as a **portable ZIP** only. Extract the ZIP from `.local/packages/` to a writable folder and open `StashFinder.exe` to register and manage partitions. Double-click `QuickSearch.cmd` to search with the main window closed. Both entry points share the active library, stored by default in the adjacent `data/` folder. [Using the portable build](docs/portable.en.md)
-- Use the **Library** menu to back up a live catalog, restore, migrate or roll back. Switching stops writes and preserves the old library. A backup includes indexes and settings, but excludes the original files on your disks. [Library guide](docs/development.en.md#library-backup-restore-and-migration)
-
-When you first use the desktop-managed backend, choose to start it and approve the Windows administrator prompt. In the overview, open the partition registration dialog, select the partitions you want, and leave automatic initial indexing enabled. Once indexing finishes, double-click a partition to browse it, or enter a query in the overview and press Enter to search all registered partitions.
-
-Ctrl+T opens a Browse tab, Ctrl+Shift+F opens a Search tab, and Ctrl+Tab switches tabs. Choose **Catalog → Index tasks** to see index progress and history. Ctrl+P opens Settings. To use the web workspace, run `StashFinder.exe --web-ui`. The web entry uses the system WebView2 Runtime.
+Ctrl+T opens a Browse tab, Ctrl+Shift+F opens a Search tab, and Ctrl+Tab switches tabs. Choose **目录库 → 索引任务** (Library → Index tasks) to see index progress and history. Ctrl+P opens Settings. To use the web workspace, run `StashFinder.exe --web-ui`. The web entry uses the system WebView2 Runtime.
 
 ## Searching and browsing
 
 Run `StashFinder.exe --browse` or choose **浏览 → 已登记分区** (Browse → Registered partitions) in Quick Search to browse the indexed folders on a partition, including offline ones. Press Backspace to go up or Ctrl+F to return to search.
 
-You can also start here with an empty catalog. Click **登记分区…** (Register partition), select a volume and click **登记所选分区** (Register selected partition). Initial indexing is enabled by default. The status bar shows progress for the selected partition. If you turn automatic indexing off, select the registered partition later to start it manually. For NTFS without a USN journal, click **仅扫描建索引** to build a scan-only index.
-
-Open **浏览 → 索引任务** (Browse → Index tasks) or run `StashFinder.exe --tasks` to see execution phases and errors in the native window. Cancel a queued, running or waiting task to pause automatic updates for its partition. Once the partition is online and ready, you can retry a failed, interrupted or cancelled task.
+In Quick Search, choose **浏览 → 索引任务** (Browse → Index tasks) or run `StashFinder.exe --tasks` to see execution phases and errors in the native window. Cancel a queued, running or waiting task to pause automatic updates for its partition. Once the partition is online and ready, you can retry a failed, interrupted or cancelled task.
 
 Run `StashFinder.exe --quick-search` to search registered partitions with the main desktop closed. In the results list, press Enter or double-click to open an online item, or press Ctrl+Shift+C to copy the path of an online or offline record.
 
@@ -44,7 +50,15 @@ Choose file analysis for a partition or folder to generate thumbnails ahead of t
 
 ## Development
 
-The backend is written in Rust, the native UI uses Rust and Win32, and indexes are stored in local SQLite databases. The web workspace uses Tauri 2, React, and TypeScript. Run `pnpm dev` to develop the web workspace and `pnpm check` for automated checks. [Development and verification](docs/development.en.md) · [Query performance baseline](docs/query-performance.en.md)
+The backend is written in Rust, the native UI uses Rust and Win32, and indexes are stored in local SQLite databases. The web workspace uses Tauri 2, React and TypeScript. Follow the [development guide](docs/development.en.md) to set up the build environment and run these commands from the repository root.
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm check
+pnpm package
+```
+
+The portable ZIP and checksum file appear under `.local/packages/`. Run `pnpm dev` to develop the web workspace. [Query performance baseline](docs/query-performance.en.md)
 
 ## License
 
