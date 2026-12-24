@@ -117,6 +117,7 @@ impl SearchIndex {
             partial: false,
             indexed_at: version.completed,
             needs_validation: version.needs_validation,
+            retry_cursor: None,
             startup_cache_loaded: true,
             directories: std::sync::Arc::new(Directories::from_slots(contents.directories)),
             links: std::sync::Arc::new(links),

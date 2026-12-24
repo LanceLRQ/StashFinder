@@ -27,6 +27,8 @@ pub struct SearchIndex {
     pub partial: bool,
     pub indexed_at: Option<u64>,
     pub needs_validation: bool,
+    // Only a failed sync that left this snapshot intact may resume in place.
+    retry_cursor: Option<crate::volume::Cursor>,
     startup_cache_loaded: bool,
     directories: Arc<Directories>,
     entries: EntryPages,
@@ -388,6 +390,7 @@ impl SearchIndex {
         }
         Ok(Self {
             revision,
+            retry_cursor: None,
             startup_cache_loaded: false,
             directories: Arc::new(Directories {
                 slots: directory_entries,

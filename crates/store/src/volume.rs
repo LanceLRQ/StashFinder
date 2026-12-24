@@ -35,6 +35,7 @@ pub struct InitialSnapshot<'a> {
     pub cursor: &'a Cursor,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Cursor {
     pub journal: Vec<u8>,
     pub next: i64,

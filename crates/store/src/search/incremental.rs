@@ -2,9 +2,9 @@ use super::{
     CachedEntry, CachedKind, CachedRow, SearchIndex, Volume, decode_name, decode_time_value,
     folded_name,
 };
-use crate::volume::{Entry, Object};
+use crate::volume::{Cursor, Entry, Object};
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Index,
@@ -14,6 +14,7 @@ use std::{
 // A result position encodes the page and slot within its immutable snapshot.
 const PAGE: usize = 256;
 pub(super) const MAX_CHANGES: usize = 4096;
+#[derive(Clone)]
 pub(super) struct EntryPages(Vec<Arc<Vec<CachedEntry>>>);
 
 #[derive(Default)]
@@ -244,6 +245,51 @@ impl FileChanges {
 }
 
 impl SearchIndex {
+    /// Keep the published pages only if the failed turn committed no changes.
+    pub fn after_sync_failure(&self, db: &Volume) -> Result<Option<Self>> {
+        if self.partial || (self.needs_validation && self.retry_cursor.is_none()) {
+            return Ok(None);
+        }
+        // Every batch, including a cursor-only update, increments the revision.
+        let cursor = db
+            .db
+            .query_row(
+                "SELECT journal,next_usn FROM generations
+             WHERE id=(SELECT active_generation FROM index_state WHERE id=1)
+               AND id=?1 AND revision=?2 AND phase='needs_validation' AND journal IS NOT NULL",
+                params![self.generation, self.revision],
+                |row| {
+                    Ok(Cursor {
+                        journal: row.get(0)?,
+                        next: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(cursor) = cursor else {
+            return Ok(None);
+        };
+        if self
+            .retry_cursor
+            .as_ref()
+            .is_some_and(|saved| saved != &cursor)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            generation: self.generation,
+            revision: self.revision,
+            indexed_at: self.indexed_at,
+            partial: false,
+            needs_validation: true,
+            retry_cursor: Some(cursor),
+            startup_cache_loaded: false,
+            directories: self.directories.clone(),
+            entries: self.entries.clone(),
+            links: self.links.clone(),
+        }))
+    }
+
     /// Return None when the update cannot account for the entire published revision.
     pub fn refresh_files(&self, db: &Volume) -> Result<Option<Self>> {
         let Some(changes) = &db.file_changes else {
@@ -377,6 +423,7 @@ impl SearchIndex {
             indexed_at: completed.map(u64::try_from).transpose()?,
             partial: false,
             needs_validation: false,
+            retry_cursor: None,
             startup_cache_loaded: false,
             directories,
             entries: self.entries.replace(edits),
@@ -421,6 +468,38 @@ fn a_split_page_keeps_order_positions_and_untouched_pages() {
         })
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
+}
+
+#[cfg(test)]
+fn failed_sync_fixture() -> Result<(tempfile::TempDir, Volume, SearchIndex)> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Volume::create(&dir.path().join("volume.sqlite"), "{}")?;
+    let g = db.begin_generation()?;
+    db.db.execute_batch(
+        "UPDATE generations SET journal=x'01', next_usn=10;
+         INSERT INTO objects(generation,id,source,kind) VALUES
+            (1,x'01','ntfs','folder'),(1,x'02','ntfs','file');
+         INSERT INTO paths VALUES (1,x'01',x'01',NULL,x'5c00'),
+            (1,x'02',x'02',x'01',x'4100');",
+    )?;
+    db.complete(g)?;
+    db.publish(g)?;
+    let old = SearchIndex::load(&db)?.unwrap();
+    db.track_file_changes();
+    db.mark_stale(g, "read failed", false)?;
+    Ok((dir, db, old))
+}
+
+#[test]
+fn failed_sync_shares_pages_until_a_verified_retry() -> Result<()> {
+    let (_dir, db, old) = failed_sync_fixture()?;
+    let stale = old.after_sync_failure(&db)?.expect("no batch committed");
+    assert!(!old.needs_validation && stale.needs_validation);
+    assert_eq!(old.revision, stale.revision);
+    assert!(Arc::ptr_eq(&old.entries.0[0], &stale.entries.0[0]));
+    assert!(Arc::ptr_eq(&old.directories, &stale.directories));
+    assert!(Arc::ptr_eq(&old.links, &stale.links));
+    Ok(())
 }
 
 #[test]

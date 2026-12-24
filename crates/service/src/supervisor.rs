@@ -1238,7 +1238,18 @@ fn run_tasks(shared: &Shared, factory: &SourceFactory, scan_factory: &ScanFactor
                             Some(index) => index.refresh_files(&db),
                             None => Ok(None),
                         },
-                        Err(error) => Err(error),
+                        Err(error) => {
+                            if !error.is::<index::JournalMissing>()
+                                && !error.is::<index::JournalCursorInvalid>()
+                                && let Some(index) = cached
+                                && let Ok(Some(stale)) = index.after_sync_failure(&db)
+                            {
+                                let status = db.index_status_with_index(Some(&stale))?;
+                                shared.install_index(&task.partition_id, status, Some(stale));
+                                return Err(error);
+                            }
+                            Err(error)
+                        }
                     }
                 } else {
                     let source = factory(&asset)?;

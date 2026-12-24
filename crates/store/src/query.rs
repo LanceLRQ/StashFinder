@@ -53,6 +53,7 @@ pub(super) fn synthetic_range(start: usize, count: usize) -> Source {
             partial: false,
             indexed_at: Some(1),
             needs_validation: false,
+            retry_cursor: None,
             startup_cache_loaded: false,
             directories: Arc::new(super::Directories::from_slots(vec![Some(
                 super::Directory::new(vec![0], "项目\\aaa\\level-1\\level-2\\深目录".into()),
